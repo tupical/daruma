@@ -708,3 +708,557 @@ async fn existing_work_unit_criteria_apply_only_to_their_task() {
         assert_eq!(s, expected, "{r}");
     }
 }
+
+const RUNNER_KEY: &str = "0123456789abcdef0123456789abcdef";
+
+async fn attestation_scope(app: &common::TestApp) -> (ProjectId, TaskId, String, Value) {
+    use daruma_auth::{Capabilities, Capability, ProjectFilter};
+    let (project, plan, task) = seed_scoped_entities(app).await;
+    let (token, agent) = common::mint_pat(
+        &app.auth_store(),
+        Capabilities::from([
+            Capability::ProjectRead,
+            Capability::ProjectWrite,
+            Capability::TaskWrite,
+        ]),
+        ProjectFilter::Only {
+            projects: vec![project],
+        },
+    )
+    .await;
+    let session = daruma_shared::AgentSessionId::new();
+    sqlx::query("INSERT INTO agent_sessions(id,agent_id,started_at) VALUES(?,?,CURRENT_TIMESTAMP)")
+        .bind(session.to_string())
+        .bind(agent.to_string())
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO plan_tasks(plan_id,task_id,position) VALUES(?,?,0)")
+        .bind(plan.to_string())
+        .bind(task.to_string())
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let rev = daruma_storage::finding_dispute::plan_revision(
+        &mut *app.pool.acquire().await.unwrap(),
+        plan,
+    )
+    .await
+    .unwrap();
+    (
+        project,
+        task,
+        token,
+        json!({"project_id":project,"plan_id":plan,"task_id":task,"plan_revision":rev,"session_or_run_id":session,"commit_oid":"a".repeat(40)}),
+    )
+}
+async fn write_policy(app: &common::TestApp, project: ProjectId, p: &Value) {
+    let (s, body) = json_method(
+        app.router.clone(),
+        Method::PATCH,
+        &app.admin_token,
+        &format!("/v1/projects/{project}/settings"),
+        Some(&json!({"attestation":p}).to_string()),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert!(!body.to_string().contains(RUNNER_KEY));
+}
+fn signed(c: Value, exit: i32, passed: bool) -> Value {
+    use hmac::{Hmac, Mac};
+    let now = chrono::Utc::now().timestamp();
+    let mut receipt = json!({"observed_commit_oid":c["request"]["scope"]["commit_oid"],"recipe_id":"suite","command":"cargo","args":["test"],"exit_code":exit,"passed":passed,"report_digest":"d".repeat(64),"started_at":now,"finished_at":now,"challenge":c});
+    receipt.sort_all_objects();
+    let key = if receipt["challenge"]["request"]["producer_id"] == "server" {
+        "fedcba9876543210fedcba9876543210"
+    } else {
+        RUNNER_KEY
+    };
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(key.as_bytes()).unwrap();
+    mac.update(b"daruma:evidence-receipt:v1\0");
+    mac.update(receipt.to_string().as_bytes());
+    json!({"receipt":receipt,"signature":hex::encode(mac.finalize().into_bytes())})
+}
+#[tokio::test]
+async fn hosted_executor_cannot_supply_independent_test_evidence() {
+    let app = TestAppBuilder::default().build().await;
+    let (project, task, token, scope) = attestation_scope(&app).await;
+    let executor = daruma_shared::AgentId::new();
+    let hosted = |principal| {
+        app.router
+            .clone()
+            .layer(axum::Extension(daruma_auth::HostPrincipal(principal)))
+    };
+    let auth_session: daruma_shared::AgentSessionId =
+        serde_json::from_value(scope["session_or_run_id"].clone()).unwrap();
+    let policy = json!({"producers":[{"id":"local","kind":"local_runner","hmac_secret":RUNNER_KEY,"allowed_recipes":["suite"]}]});
+    write_policy(&app, project, &policy).await;
+    let request = json!({"scope":scope,"producer_id":"local","recipe_id":"suite"}).to_string();
+    let (status, challenge) =
+        json_post(hosted(executor), &token, "/v1/evidence/challenge", &request).await;
+    assert_eq!(status, StatusCode::OK, "{challenge}");
+    assert_eq!(challenge["principal_id"], json!(executor));
+    assert_ne!(challenge["actor_id"], json!(executor));
+    let receipt = signed(challenge, 0, true).to_string();
+    let status = json_post(
+        hosted(daruma_shared::AgentId::new()),
+        &token,
+        "/v1/evidence/attest",
+        &receipt,
+    )
+    .await
+    .0;
+    assert_eq!(status, StatusCode::CONFLICT);
+    sqlx::query("UPDATE agent_sessions SET agent_id=? WHERE id=?")
+        .bind(executor.to_string())
+        .bind(auth_session.to_string())
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let (status, result) =
+        json_post(hosted(executor), &token, "/v1/evidence/attest", &receipt).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let evidence = app
+        .state
+        .evidence
+        .get(serde_json::from_value(result["evidence_id"].clone()).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(evidence.actor.id, Some(executor));
+    assert_eq!(evidence.authenticated_actor_id, Some(executor));
+    assert!(!app
+        .state
+        .evidence
+        .has_independent_test_verification(task, executor, scope["commit_oid"].as_str().unwrap())
+        .await
+        .unwrap());
+}
+#[tokio::test]
+async fn signed_runs_replay_scope_disputes_and_replica_boundary() {
+    let app = TestAppBuilder::default().build().await;
+    let (project, task, token, mut scope) = attestation_scope(&app).await;
+    let settings = format!("/v1/projects/{project}/settings");
+    let mut policy = json!({"producers":[{"id":"local","kind":"local_runner","hmac_secret":RUNNER_KEY,"allowed_recipes":["suite"]},{"id":"server","kind":"server_runner","hmac_secret":"fedcba9876543210fedcba9876543210","allowed_recipes":["suite"]}]});
+    write_policy(&app, project, &policy).await;
+    let (status, redacted) = json_get(app.router.clone(), &token, &settings).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!redacted.to_string().contains(RUNNER_KEY));
+    assert_eq!(
+        json_method(
+            app.router.clone(),
+            Method::PATCH,
+            &token,
+            &settings,
+            Some(r#"{"attestation":null}"#)
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    // Even a workspace-wide writer with the normal command/replica capabilities cannot set secrets.
+    let (writer, _) = common::mint_pat(
+        &app.auth_store(),
+        daruma_auth::Capabilities::from([
+            daruma_auth::Capability::ProjectWrite,
+            daruma_auth::Capability::TaskWrite,
+        ]),
+        daruma_auth::ProjectFilter::All,
+    )
+    .await;
+    for (path, body) in [
+        (
+            "/v1/commands",
+            json!({"command":{"type":"update_project_settings","project_id":project,"attestation":null}}),
+        ),
+        (
+            "/v1/mcp",
+            json!({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"daruma_project_settings_update","arguments":{"attestation":null}}}),
+        ),
+        (
+            "/v1/events/replica",
+            json!({"events":[{"payload":{"type":"project_settings_changed","attestation":null}}]}),
+        ),
+    ] {
+        assert_eq!(
+            json_post(app.router.clone(), &writer, path, &body.to_string())
+                .await
+                .0,
+            StatusCode::FORBIDDEN,
+            "{path}"
+        );
+    }
+    let mut proof = json!({"evidence":{"scope":{"kind":"task","id":task},"kind":"artifact_created","trust_level":"server_verified","target":format!("test-verification:{}","a".repeat(40)),"payload":{"passed":true,"exit_code":0}}});
+    let post = |path: &'static str, body: String| {
+        let router = app.router.clone();
+        let token = token.clone();
+        async move { json_post(router, &token, path, &body).await }
+    };
+    let (s, v) = post("/v1/evidence", proof.to_string()).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let ev = &v["data"]["evidence"];
+    assert_eq!(ev["trust_level"], "self_reported");
+    let mut ids = vec![ev["id"].clone()];
+    // Ordinary evidence may implicitly start the task and advance its plan revision.
+    let plan: PlanId = serde_json::from_value(scope["plan_id"].clone()).unwrap();
+    scope["plan_revision"] = json!(daruma_storage::finding_dispute::plan_revision(
+        &mut *app.pool.acquire().await.unwrap(),
+        plan
+    )
+    .await
+    .unwrap());
+    for (level, principal) in [
+        ("server_verified", Value::Null),
+        ("self_reported", json!(app.admin_agent_id)),
+    ] {
+        proof["evidence"] = ev.clone();
+        proof["evidence"]["trust_level"] = json!(level);
+        proof["evidence"]["authenticated_actor_id"] = principal;
+        let event = EventEnvelope::new(
+            Actor::user(),
+            Event::EvidenceRecorded {
+                evidence: serde_json::from_value(proof["evidence"].clone()).unwrap(),
+            },
+        );
+        assert_eq!(
+            json_post(
+                app.router.clone(),
+                &app.admin_token,
+                "/v1/events/replica",
+                &json!({"events":[event]}).to_string()
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    let executor = daruma_shared::AgentId::new();
+    let gate = || {
+        app.state.evidence.has_independent_test_verification(
+            task,
+            executor,
+            scope["commit_oid"].as_str().unwrap(),
+        )
+    };
+    assert!(!gate().await.unwrap());
+    let challenge = |id: &str| {
+        post(
+            "/v1/evidence/challenge",
+            json!({"scope":scope,"producer_id":id,"recipe_id":"suite"}).to_string(),
+        )
+    };
+    assert_eq!(challenge("unknown").await.0, StatusCode::FORBIDDEN);
+    let mut last = Value::Null;
+    for (id, exit, claimed, expected) in [
+        ("local", 1, true, false),
+        ("local", 0, false, false),
+        ("local", 0, true, true),
+        ("server", 0, true, true),
+    ] {
+        let (s, c) = challenge(id).await;
+        assert_eq!(s, StatusCode::OK, "{c}");
+        let signed = signed(c, exit, claimed);
+        for (ptr, val) in [
+            ("/receipt/exit_code", json!(123)),
+            ("/receipt/observed_commit_oid", json!("b".repeat(40))),
+            (
+                "/receipt/challenge/request/scope/session_or_run_id",
+                json!(uuid::Uuid::new_v4()),
+            ),
+            (
+                "/receipt/challenge/request/scope/task_id",
+                json!(TaskId::new()),
+            ),
+            (
+                "/receipt/challenge/request/scope/plan_id",
+                json!(PlanId::new()),
+            ),
+        ] {
+            let mut altered = signed.clone();
+            *altered.pointer_mut(ptr).unwrap() = val;
+            assert!(matches!(
+                post("/v1/evidence/attest", altered.to_string())
+                    .await
+                    .0
+                    .as_u16(),
+                403 | 409
+            ));
+        }
+        assert_eq!(
+            json_post(
+                app.router.clone(),
+                &writer,
+                "/v1/evidence/attest",
+                &signed.to_string()
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        let (a, b) = tokio::join!(
+            post("/v1/evidence/attest", signed.to_string()),
+            post("/v1/evidence/attest", signed.to_string())
+        );
+        assert_eq!(a.0, StatusCode::OK, "{}", a.1);
+        assert_eq!(a, b);
+        assert_eq!(
+            post("/v1/evidence/attest", format!("{} ", signed)).await.0,
+            StatusCode::CONFLICT
+        );
+        let eid = &a.1["evidence_id"];
+        ids.push(eid.clone());
+        let (_, view) = json_get(
+            app.router.clone(),
+            &token,
+            &format!("/v1/evidence/{}", eid.as_str().unwrap()),
+        )
+        .await;
+        assert_eq!(
+            view["evidence"]["trust_level"],
+            if id == "local" {
+                "locally_attested"
+            } else {
+                "server_verified"
+            }
+        );
+        assert_eq!(view["evidence"]["payload"]["passed"], expected);
+        assert_eq!(gate().await.unwrap(), expected);
+        last = signed;
+    }
+    let (_, list) = json_get(
+        app.router.clone(),
+        &token,
+        &format!("/v1/evidence?task_id={task}"),
+    )
+    .await;
+    assert_eq!(list["evidence"].as_array().unwrap().len(), ids.len());
+    let event_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM events WHERE kind='evidence_recorded'")
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(event_count, ids.len() as i64);
+    let (s,f)=json_post(app.router.clone(),&app.admin_token,"/v1/audit/findings",&json!({"finding":{"project_id":project,"plan_id":plan,"task_id":task,"plan_revision":scope["plan_revision"],"lens_key":"delivery","check_key":"suite","category":"critique","severity":"warn","title":"Test"}}).to_string()).await;
+    assert_eq!(s, StatusCode::OK, "{f}");
+    let uri = format!(
+        "/v1/audit/findings/{}",
+        f["finding"]["id"].as_str().unwrap()
+    );
+    let mut response = json!({"plan_revision":scope["plan_revision"],"status":"acknowledged","reason":"run receipts","evidence_ids":ids});
+    let (s, r) = json_post(
+        app.router.clone(),
+        &token,
+        &format!("{uri}/status"),
+        &response.to_string(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    let (_, history) = json_get(app.router.clone(), &token, &uri).await;
+    for (id, level) in ids.iter().zip([
+        "self_reported",
+        "locally_attested",
+        "locally_attested",
+        "locally_attested",
+        "server_verified",
+    ]) {
+        assert!(history["history"][1]["evidence"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"evidence_id":id,"trust_level":level})));
+    }
+    response["status"] = json!("resolved");
+    assert_eq!(
+        json_post(
+            app.router.clone(),
+            &token,
+            &format!("{uri}/status"),
+            &response.to_string()
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    let cid = last
+        .pointer("/receipt/challenge/challenge_id")
+        .unwrap()
+        .as_str()
+        .unwrap();
+    sqlx::query("UPDATE evidence_attestations SET expires_at=0 WHERE challenge_id=?")
+        .bind(cid)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        post("/v1/evidence/attest", last.to_string()).await.0,
+        StatusCode::CONFLICT
+    );
+    let (_, fresh) = challenge("local").await;
+    let receipt = signed(fresh, 0, true);
+    policy["producers"][0]["revoked"] = json!(true);
+    write_policy(&app, project, &policy).await;
+    assert_eq!(
+        post("/v1/evidence/attest", receipt.to_string()).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let (_, fresh) = challenge("server").await;
+    sqlx::query("UPDATE plans SET goal='changed' WHERE id=?")
+        .bind(plan.to_string())
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        post("/v1/evidence/attest", signed(fresh, 0, true).to_string())
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    // Old installations can contain a stored JSON null as well as a missing row.
+    sqlx::query(
+        "UPDATE project_settings SET value='null' WHERE project_id=? AND key='attestation'",
+    )
+    .bind(project.to_string())
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    let (s, settings_with_null) = json_get(app.router.clone(), &token, &settings).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(settings_with_null["attestation"].is_null());
+    write_policy(&app, project, &Value::Null).await;
+    assert!(json_get(app.router.clone(), &token, &settings).await.1["attestation"].is_null());
+}
+
+#[tokio::test]
+async fn git_verification_requires_access_and_records_only_matching_commit() {
+    use axum::{extract::Request as HttpRequest, response::IntoResponse, routing::get, Json};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = hits.clone();
+    let oid = "a".repeat(40);
+    let mock = Router::new().fallback(get(move |req: HttpRequest| {
+        let counter = counter.clone();
+        let oid = oid.clone();
+        async move {
+            counter.fetch_add(1, Ordering::SeqCst);
+            let path = req.uri().path();
+            if path.starts_with("/timeout/") {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            }
+            if req
+                .headers()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                != Some("Bearer test-git-token")
+            {
+                return StatusCode::UNAUTHORIZED.into_response();
+            }
+            if path.starts_with("/403/") {
+                return StatusCode::FORBIDDEN.into_response();
+            }
+            if path.starts_with("/401/") {
+                return StatusCode::UNAUTHORIZED.into_response();
+            }
+            if path.starts_with("/wrong/") {
+                return Json(json!({"sha":"wrong"})).into_response();
+            }
+            if path == format!("/repos/org/repo/commits/{oid}") {
+                return Json(json!({"sha":oid})).into_response();
+            }
+            if path == format!("/projects/org%2Frepo/repository/commits/{oid}") {
+                return Json(json!({"id":oid})).into_response();
+            }
+            StatusCode::NOT_FOUND.into_response()
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let app = TestAppBuilder::default().build().await;
+    let (project, task, token, scope) = attestation_scope(&app).await;
+    let (foreign, _) = common::mint_pat(
+        &app.auth_store(),
+        daruma_auth::Capabilities::from([daruma_auth::Capability::ProjectWrite]),
+        daruma_auth::ProjectFilter::Only {
+            projects: vec![ProjectId::new()],
+        },
+    )
+    .await;
+    for (provider, base, enabled, success) in [
+        ("github", "", false, false),
+        ("github", "", true, true),
+        ("gitlab", "", true, true),
+        ("github", "403", true, false),
+        ("gitlab", "404", true, false),
+        ("github", "401", true, false),
+        ("github", "wrong", true, false),
+        ("gitlab", "timeout", true, false),
+    ] {
+        let policy = json!({"git_verify":{"provider":provider,"api_base":format!("http://{addr}/{base}"),"repo":"org/repo","token":"test-git-token","enabled":enabled}});
+        write_policy(&app, project, &policy).await;
+        assert!(!json_get(
+            app.router.clone(),
+            &token,
+            &format!("/v1/projects/{project}/settings")
+        )
+        .await
+        .1
+        .to_string()
+        .contains("test-git-token"));
+        let before = hits.load(Ordering::SeqCst);
+        if base.is_empty() && provider == "github" {
+            let body = scoped_evidence_body("project", project.as_uuid());
+            let (s, v) = json_post(app.router.clone(), &token, "/v1/evidence", &body).await;
+            assert_eq!(s, StatusCode::OK, "{v}");
+            assert_eq!(v["data"]["evidence"]["trust_level"], "self_reported");
+            assert_eq!(hits.load(Ordering::SeqCst), before);
+        }
+        let path = "/v1/evidence/verify-commit";
+        assert_eq!(
+            json_post(app.router.clone(), &foreign, path, &scope.to_string())
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), before);
+        let (s, v) = json_post(app.router.clone(), &token, path, &scope.to_string()).await;
+        assert_eq!(
+            s,
+            if success {
+                StatusCode::OK
+            } else {
+                StatusCode::FORBIDDEN
+            },
+            "{v}"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), before + usize::from(enabled));
+        if success {
+            let (_, ev) = json_get(
+                app.router.clone(),
+                &token,
+                &format!("/v1/evidence/{}", v["evidence_id"].as_str().unwrap()),
+            )
+            .await;
+            assert_eq!(
+                ev["evidence"]["target"],
+                format!("commit-reachable:{}", "a".repeat(40))
+            );
+            assert_eq!(ev["evidence"]["trust_level"], "server_verified");
+        }
+    }
+    assert!(!app
+        .state
+        .evidence
+        .has_independent_test_verification(task, daruma_shared::AgentId::new(), &"a".repeat(40))
+        .await
+        .unwrap());
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM evidence WHERE trust_level='server_verified'")
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(count, 2);
+    server.abort();
+}

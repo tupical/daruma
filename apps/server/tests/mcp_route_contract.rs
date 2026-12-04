@@ -80,6 +80,9 @@ fn arguments(tool: &daruma_mcp::ToolDefinition) -> Value {
     let mut args = example(&tool.input_schema);
     match tool.name {
         "daruma_update" | "daruma_plan_upsert" => args["title"] = json!("x"),
+        "daruma_audit_findings" => {
+            args["project_id"] = json!("00000000-0000-0000-0000-000000000001")
+        }
         "daruma_workspace_resolve" => args["scope_path"] = json!("/tmp/daruma-route-contract"),
         "daruma_reserve_files" => args["paths"] = json!(["src/lib.rs"]),
         "daruma_plan_materialize" => {

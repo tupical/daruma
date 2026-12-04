@@ -265,6 +265,7 @@ async fn materialize_retries_replay_the_committed_batch() {
         call_tool(&agent, name, args.clone())
     );
     assert_eq!(a, b);
+    assert!(!a["critique"]["findings"].as_array().unwrap().is_empty());
     assert_eq!(a["task_ids"].as_array().unwrap().len(), 3);
     let after = total().await.unwrap();
     assert_eq!(after - before, a["data"].as_array().unwrap().len() as i64);

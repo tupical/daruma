@@ -29,6 +29,7 @@ use daruma_storage::{
 };
 
 struct Stack {
+    evidence: Arc<EvidenceRepo>,
     handler: CommandHandler,
     relations: Arc<RelationRepo>,
     gate: Arc<dyn LifecycleGate>,
@@ -87,6 +88,7 @@ async fn stack() -> Stack {
     .with_lifecycle_gate(gate.clone());
 
     Stack {
+        evidence,
         handler,
         relations,
         gate,
@@ -2475,7 +2477,7 @@ async fn independent_test_attestation_binds_task_revision_and_authenticated_veri
             RuleTrigger::TaskBeforeComplete,
             Requirement::IndependentTestVerification {
                 executor_id: executor,
-                source_revision: revision,
+                source_revision: revision.clone(),
             },
             RuleMode::Required,
             false,
@@ -2578,10 +2580,36 @@ async fn independent_test_attestation_binds_task_revision_and_authenticated_veri
     let Event::EvidenceRecorded { evidence } = &recorded.events[0].payload else {
         panic!("missing evidence")
     };
-    let mut retracted = proof.clone();
-    retracted.supersedes = Some(evidence.id);
-    retracted.payload = serde_json::json!({ "passed": false });
+    assert_eq!(evidence.trust_level, "self_reported");
+    let err = stack
+        .handler
+        .handle(complete(), Actor::user())
+        .await
+        .unwrap_err();
+    assert!(is_blocked(&err, "independent-tests"), "{err}");
+
+    let mut attested = evidence.clone();
+    attested.id = daruma_shared::EvidenceId::new();
+    attested.trust_level = "locally_attested".into();
+    assert_eq!(attested.actor.id, Some(verifier));
+    assert_eq!(attested.authenticated_actor_id, Some(verifier));
+    let record = |evidence| {
+        daruma_events::EventEnvelope::new(Actor::user(), Event::EvidenceRecorded { evidence })
+    };
     stack
+        .evidence
+        .apply_event(&record(attested.clone()))
+        .await
+        .unwrap();
+    assert!(stack
+        .evidence
+        .has_independent_test_verification(task, executor, &revision)
+        .await
+        .unwrap());
+    let mut retracted = proof;
+    retracted.supersedes = Some(attested.id);
+    retracted.payload = serde_json::json!({ "passed": false });
+    let outcome = stack
         .handler
         .handle_authenticated_with_warnings(
             Command::RecordEvidence {
@@ -2593,21 +2621,17 @@ async fn independent_test_attestation_binds_task_revision_and_authenticated_veri
         )
         .await
         .unwrap();
-    assert!(stack
+    assert!(outcome.events.iter().any(|e| matches!(e.payload, Event::EvidenceSuperseded { evidence_id, .. } if evidence_id == attested.id)));
+    let err = stack
         .handler
         .handle(complete(), Actor::user())
         .await
-        .is_err());
-    stack
-        .handler
-        .handle_authenticated_with_warnings(
-            Command::RecordEvidence { evidence: proof },
-            Actor::user(),
-            verifier,
-            false,
-        )
-        .await
-        .unwrap();
+        .unwrap_err();
+    assert!(is_blocked(&err, "independent-tests"), "{err}");
+
+    attested.id = daruma_shared::EvidenceId::new();
+    attested.trust_level = "server_verified".into();
+    stack.evidence.apply_event(&record(attested)).await.unwrap();
     stack
         .handler
         .handle(complete(), Actor::user())

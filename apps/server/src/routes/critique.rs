@@ -20,6 +20,7 @@ enum Code {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Input {
+    client_command_id: Option<uuid::Uuid>,
     #[serde(default)]
     code: Code,
     plan_revision: Option<String>,
@@ -94,6 +95,21 @@ pub(super) async fn run(
         return Ok(Json(
             json!({"code_allowed":code_allowed,"plan_revision":revision}),
         ));
+    }
+    if let Some(key) = input.client_command_id {
+        let prior: Option<(String, String)> = sqlx::query_as(
+            "SELECT plan_id, report FROM critique_receipts WHERE project_id=? AND client_command_id=? AND expires_at > unixepoch()",
+        )
+        .bind(plan.project_id.to_string()).bind(key.to_string()).fetch_optional(&mut *tx)
+        .await.map_err(|e| CoreError::storage(e.to_string()))?;
+        if let Some((plan_id, report)) = prior {
+            if plan_id != id.to_string() {
+                return Err(CoreError::conflict("client_command_id_payload_mismatch").into());
+            }
+            return Ok(Json(
+                serde_json::from_str(&report).map_err(|e| CoreError::storage(e.to_string()))?,
+            ));
+        }
     }
     // Restrict even malformed legacy memberships to this project. Never return task prose.
     let sql = format!(
@@ -230,10 +246,18 @@ pub(super) async fn run(
             visible.push(json!({"id":finding_id,"lens":lens,"title":title}));
         }
     }
+    let report = json!({"findings":visible, "plan_revision":revision, "code":coverage,"test_execution":"unknown"});
+    if let Some(key) = input.client_command_id {
+        sqlx::query("DELETE FROM critique_receipts WHERE expires_at <= unixepoch()")
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| CoreError::storage(e.to_string()))?;
+        sqlx::query("INSERT INTO critique_receipts(project_id,client_command_id,plan_id,report,expires_at) VALUES(?,?,?,?,unixepoch()+604800)")
+            .bind(plan.project_id.to_string()).bind(key.to_string()).bind(id.to_string()).bind(report.to_string())
+            .execute(&mut *tx).await.map_err(|e| CoreError::storage(e.to_string()))?;
+    }
     tx.commit()
         .await
         .map_err(|e| CoreError::storage(e.to_string()))?;
-    Ok(Json(
-        json!({"findings":visible, "plan_revision":revision, "code":coverage,"test_execution":"unknown"}),
-    ))
+    Ok(Json(report))
 }

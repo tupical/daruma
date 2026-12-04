@@ -1438,12 +1438,18 @@ pub async fn call_tool(client: &ApiClient, name: &str, arguments: Value) -> anyh
 }
 
 /// A failed or unavailable advisory must not change a successful mutation receipt.
-async fn attach_critique(client: &ApiClient, plan: &str, result: &mut Value) {
+async fn attach_critique(
+    client: &ApiClient,
+    plan: &str,
+    key: Option<uuid::Uuid>,
+    result: &mut Value,
+) {
     let Ok(plan) = plan.parse::<daruma_shared::PlanId>() else {
         return;
     };
     let path = format!("/v1/plans/{plan}/critique");
-    let request = client.post_json(&path, json!({}));
+    let body = key.map_or_else(|| json!({}), |id| json!({"client_command_id":id}));
+    let request = client.post_json(&path, body);
     if let Ok(Ok(report)) = tokio::time::timeout(std::time::Duration::from_secs(2), request).await {
         if report["findings"]
             .as_array()
@@ -1958,7 +1964,7 @@ async fn dispatch_tool(client: &ApiClient, name: &str, arguments: Value) -> anyh
                 result["task_ids"] = json!(task_ids);
             }
             if let Some(id) = materialized_ids(&result, &args).0 {
-                attach_critique(client, &id, &mut result).await;
+                attach_critique(client, &id, key, &mut result).await;
             }
             match claim {
                 Some(claim) => Ok(claim_after_materialize(client, &args, &claim, result).await),
@@ -2369,7 +2375,7 @@ async fn dispatch_tool(client: &ApiClient, name: &str, arguments: Value) -> anyh
                     json!({"type":"amend_plan_task","plan_id": plan_id,"task_id": task_id,"patch": patch}),
                 )
                 .await?;
-            attach_critique(client, &plan_id, &mut result).await;
+            attach_critique(client, &plan_id, None, &mut result).await;
             Ok(result)
         }
         "daruma_move_project" => {

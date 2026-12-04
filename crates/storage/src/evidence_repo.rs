@@ -102,6 +102,7 @@ impl EvidenceRepo {
         let found: i64 = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM evidence WHERE scope_kind = 'task' AND scope_id = ? \
              AND kind = 'artifact_created' AND target = ? AND superseded_by IS NULL \
+             AND trust_level IN ('locally_attested','server_verified') \
              AND authenticated_actor_id IS NOT NULL AND authenticated_actor_id = actor_id AND actor_id != ? \
              AND json_type(payload, '$.passed') = 'true')",
         )
@@ -415,8 +416,8 @@ impl EvidenceRepo {
              (id, kind, scope_kind, scope_id, target, doc_version, \
               actor_kind, actor_id, actor_name, reason, payload, \
               project_id, plan_id, task_id, run_id, artifact_id, rule_id, \
-              recorded_at, superseded_by, authenticated_actor_id) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+              recorded_at, superseded_by, authenticated_actor_id, trust_level) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT(id) DO NOTHING",
         )
         .bind(ev.id.to_string())
@@ -439,6 +440,7 @@ impl EvidenceRepo {
         .bind(ev.recorded_at.to_rfc3339())
         .bind(ev.superseded_by.map(|i| i.to_string()))
         .bind(ev.authenticated_actor_id.map(|i| i.to_string()))
+        .bind(&ev.trust_level)
         .execute(executor)
         .await
         .map_err(|e| CoreError::storage(e.to_string()))?;

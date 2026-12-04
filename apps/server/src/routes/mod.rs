@@ -13,6 +13,7 @@
 //! The bearer middleware lives in `middleware/auth.rs`. WS auth uses the
 //! `Sec-WebSocket-Protocol` subprotocol — implemented in W2.3.
 
+mod attestation;
 mod critique;
 pub mod downloads;
 pub mod pairing;
@@ -90,6 +91,67 @@ fn compute_sunset() -> HeaderValue {
 }
 
 // ── Router ─────────────────────────────────────────────────────────────────────
+
+/// Inspect policy keys before deserialization can discard an explicit null.
+pub fn changes_project_policy(path: &str, body: &serde_json::Value, key: &str) -> bool {
+    let has_key = |value: Option<&serde_json::Value>| {
+        value
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(|object| object.contains_key(key))
+    };
+    if path.ends_with("/settings") {
+        return has_key(Some(body));
+    }
+    if matches!(path, "/v1/commands" | "/commands") {
+        let command = body.get("command");
+        return command.and_then(|c| c.get("type")).and_then(|t| t.as_str())
+            == Some("update_project_settings")
+            && has_key(command);
+    }
+    if matches!(path, "/v1/events/replica" | "/events/replica") {
+        return body
+            .get("events")
+            .and_then(|events| events.as_array())
+            .into_iter()
+            .flatten()
+            .any(|envelope| {
+                let payload = envelope.get("payload").unwrap_or(envelope);
+                payload.get("type").and_then(|t| t.as_str()) == Some("project_settings_changed")
+                    && has_key(Some(payload))
+            });
+    }
+    // MCP: одиночный JSON-RPC запрос или batch.
+    let calls = body
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(std::slice::from_ref(body));
+    calls.iter().any(|call| {
+        call.get("method").and_then(|m| m.as_str()) == Some("tools/call")
+            && call.pointer("/params/name").and_then(|n| n.as_str())
+                == Some("daruma_project_settings_update")
+            && has_key(call.pointer("/params/arguments"))
+    })
+}
+
+// Credentials must never enter replicated events, command receipts or MCP telemetry.
+async fn private_settings_boundary(req: Request, next: Next) -> axum::response::Response {
+    let (parts, body) = req.into_parts();
+    let path = parts.uri.path();
+    let raw = match axum::body::to_bytes(body, 2 << 20).await {
+        Ok(raw) => raw,
+        Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+    };
+    if serde_json::from_slice(&raw)
+        .is_ok_and(|value| changes_project_policy(path, &value, "attestation"))
+    {
+        return ApiError::from(CoreError::forbidden(
+            "write attestation through project settings",
+        ))
+        .into_response();
+    }
+    next.run(Request::from_parts(parts, axum::body::Body::from(raw)))
+        .await
+}
 
 /// Build the complete Axum [`Router`].
 pub fn router(state: AppState) -> Router {
@@ -188,6 +250,9 @@ fn authed_routes(state: AppState, auth_layer: AuthLayer) -> Router {
             "/rules/{id}",
             get(get_rule).patch(patch_rule).delete(delete_rule),
         )
+        .route("/evidence/challenge", post(attestation::challenge))
+        .route("/evidence/attest", post(attestation::attest))
+        .route("/evidence/verify-commit", post(attestation::verify_commit))
         .route("/evidence", get(list_evidence).post(record_evidence))
         .route("/evidence/{id}", get(get_evidence))
         // ── Artifact Registry (P4) ─────────────────────────────────────────
@@ -239,12 +304,23 @@ fn authed_routes(state: AppState, auth_layer: AuthLayer) -> Router {
             "/workspace-registry/resolve",
             post(resolve_workspace_context),
         )
-        .route("/mcp", post(mcp_http))
-        .route("/commands", post(dispatch_command))
+        .route(
+            "/mcp",
+            post(mcp_http).route_layer(axum::middleware::from_fn(private_settings_boundary)),
+        )
+        .route(
+            "/commands",
+            post(dispatch_command)
+                .route_layer(axum::middleware::from_fn(private_settings_boundary)),
+        )
         .route("/events", get(list_events))
         .route("/events/origin", get(event_log_origin))
         .route("/events/snapshot", get(latest_bootstrap_snapshot))
-        .route("/events/replica", post(append_replica_events))
+        .route(
+            "/events/replica",
+            post(append_replica_events)
+                .route_layer(axum::middleware::from_fn(private_settings_boundary)),
+        )
         .route("/history", get(list_entity_history))
         .route("/history/latest", get(latest_history))
         .route("/history/summary", get(history_summary))
@@ -2243,11 +2319,14 @@ async fn project_settings_json(state: &AppState, id: ProjectId) -> Result<Value,
         }
         Err(e) => return Err(ApiError::from(e)),
     }
+    body["attestation"] = attestation::public_policy(state, id).await?;
     Ok(body)
 }
 
 #[derive(Deserialize)]
 struct ProjectSettingsPatchBody {
+    #[serde(default, deserialize_with = "daruma_domain::deserialize_double_option")]
+    attestation: Option<Option<attestation::Policy>>,
     #[serde(default)]
     auto_append: daruma_domain::AutoAppendPatch,
     #[serde(default, deserialize_with = "daruma_domain::deserialize_double_option")]
@@ -2256,19 +2335,50 @@ struct ProjectSettingsPatchBody {
     audit: Option<Option<Value>>,
 }
 
+/// In-process authorization for this one project's settings PATCH from a hosted admin session.
+#[derive(Clone, Copy)]
+pub struct HostedAttestationWrite {
+    pub project: ProjectId,
+}
+
 /// `PATCH /v1/projects/{id}/settings` — partial update of the auto-append
 /// toggles, the `intake_source` policy and/or the `audit` thresholds object
 /// (`null` removes either; an object replaces it whole),
 /// dispatched through the command bus (event-sourced).
 async fn patch_project_settings(
     auth: axum::Extension<AuthContext>,
+    hosted: Option<axum::Extension<HostedAttestationWrite>>,
     State(state): State<AppState>,
     Path(id_str): Path<String>,
     Json(body): Json<ProjectSettingsPatchBody>,
 ) -> Result<impl IntoResponse, ApiError> {
+    let id = parse_project_id(&id_str)?;
+    if let Some(policy) = body.attestation {
+        if !hosted.is_some_and(|grant| grant.project == id) {
+            auth.require(Capability::TokenWrite)
+                .map_err(ApiError::from_missing_cap)?;
+        }
+        if body.intake_source.is_some()
+            || body.audit.is_some()
+            || body.auto_append.interview.is_some()
+            || body.auto_append.human_log.is_some()
+        {
+            return Err(
+                CoreError::validation("write attestation policy in a separate PATCH").into(),
+            );
+        }
+        attestation::set_policy(&state, id, policy).await?;
+        return Ok(Json(MutationResponse {
+            success: true,
+            event_id: None,
+            event_seq: None,
+            data: project_settings_json(&state, id).await?,
+            warnings: vec![],
+            client_command_id: None,
+        }));
+    }
     auth.require(Capability::ProjectWrite)
         .map_err(ApiError::from_missing_cap)?;
-    let id = parse_project_id(&id_str)?;
     let envs = state
         .commands
         .dispatch(
@@ -5141,6 +5251,10 @@ async fn append_replica_events(
 }
 
 fn guarded_replica_event(event: &Event) -> bool {
+    if let Event::EvidenceRecorded { evidence } = event {
+        return evidence.trust_level != "self_reported"
+            || evidence.authenticated_actor_id.is_some();
+    }
     matches!(
         event,
         Event::RunStarted { .. }

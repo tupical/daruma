@@ -57,6 +57,15 @@ async fn check(state: &AppState, auth: &AuthContext, req: Request) -> Result<Req
         ["plans", id, "progress" | "graph" | "fanout" | "next-task" | "runs"] if read => {
             plan(state, auth, parse_id(id.to_string(), "plan")?).await?;
         }
+        ["projects", id, "settings"] if req.method() == Method::PATCH => {
+            let id = parse_id(id.to_string(), "project")?;
+            require_project_scope(auth, Some(id))?;
+            let (req, body) = read_body::<ProjectSettingsPatchBody>(req).await?;
+            if body.attestation.is_none() {
+                return Err(denied());
+            }
+            return Ok(req);
+        }
         ["projects", id, "settings" | "documents"] if read => {
             require_project_scope(auth, Some(parse_id(id.to_string(), "project")?))?
         }
@@ -235,6 +244,10 @@ async fn check(state: &AppState, auth: &AuthContext, req: Request) -> Result<Req
             )
             .await?;
             return Ok(req);
+        }
+        // Each handler checks the authenticated project against the validated binding.
+        ["evidence", "challenge" | "attest" | "verify-commit"] if req.method() == Method::POST => {
+            return Ok(req)
         }
         ["evidence"] if req.method() == Method::POST => {
             let (req, b) = read_body::<RecordEvidenceBody>(req).await?;

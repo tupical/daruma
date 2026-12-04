@@ -607,7 +607,9 @@ Effective rules для сущности E:
 При изменении проверяемого кода обновите закреплённую ревизию.
 
 Подтверждение — `artifact_created` на **той же task scope**, с точным
-`target: "test-verification:<source_revision>"` и `payload: {"passed": true}`.
+`target: "test-verification:<source_revision>"` и `payload: {"passed": true}`. С миграции 0070 gate требует также
+серверный уровень `locally_attested` или `server_verified` из подписанной
+квитанции `POST /v1/evidence/attest`. На хостинге challenge привязан к агенту токена и к идентификатору исполнителя из `HostPrincipal`. При проверке независимости используется этот идентификатор.
 Проектное/tenant evidence, пустой target, другая ревизия, строка `"true"`,
 отозванное свидетельство и самоаттестация не удовлетворяют требование.
 
