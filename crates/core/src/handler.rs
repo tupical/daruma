@@ -454,7 +454,8 @@ impl CommandHandler {
         cmd: Command,
         actor: Actor,
     ) -> Result<DispatchOutcome> {
-        self.handle_with_run_owner(cmd, actor, None, false).await
+        self.handle_with_run_owner(cmd, actor, None, false, false)
+            .await
     }
 
     /// Server entry point that binds run ownership to the authenticated token
@@ -466,7 +467,19 @@ impl CommandHandler {
         authenticated_agent_id: AgentId,
         is_admin: bool,
     ) -> Result<DispatchOutcome> {
-        self.handle_with_run_owner(cmd, actor, Some(authenticated_agent_id), is_admin)
+        self.handle_with_run_owner(cmd, actor, Some(authenticated_agent_id), is_admin, false)
+            .await
+    }
+
+    /// The transport has checked both the command capability and project:write.
+    pub async fn handle_with_session_evidence(
+        &self,
+        cmd: Command,
+        actor: Actor,
+        authenticated_agent_id: AgentId,
+        is_admin: bool,
+    ) -> Result<DispatchOutcome> {
+        self.handle_with_run_owner(cmd, actor, Some(authenticated_agent_id), is_admin, true)
             .await
     }
 
@@ -476,6 +489,7 @@ impl CommandHandler {
         actor: Actor,
         authenticated_agent_id: Option<AgentId>,
         is_admin: bool,
+        session_evidence: bool,
     ) -> Result<DispatchOutcome> {
         // Evidence must be attributed to the authenticated principal, never to
         // a client-asserted actor: the payload actor is untrusted for
@@ -611,6 +625,85 @@ impl CommandHandler {
                 evidence.authenticated_actor_id = authenticated_agent_id;
             }
         }
+        let mut derived = Vec::new();
+        for event in &events {
+            use daruma_domain::EvidenceKind;
+            let (id, kind, payload, at) = match event {
+                Event::TaskCreated { task } if !task.acceptance_criteria.is_empty() => {
+                    if !session_evidence {
+                        return Err(CoreError::forbidden(
+                            "task criteria require authenticated project:write",
+                        ));
+                    }
+                    if task.acceptance_criteria.iter().any(|s| s.trim().is_empty()) {
+                        return Err(CoreError::validation(
+                            "acceptance criteria must contain text",
+                        ));
+                    }
+                    let id = task
+                        .id
+                        .ok_or_else(|| CoreError::validation("criteria require a task id"))?;
+                    if self.tasks.get(id).await?.is_some() {
+                        return Err(CoreError::conflict("criteria intake requires a new task"));
+                    }
+                    (
+                        id,
+                        EvidenceKind::AcceptanceCriteriaDefined,
+                        serde_json::json!({"criteria": task.acceptance_criteria}),
+                        time::now(),
+                    )
+                }
+                Event::TaskCompleted {
+                    task_id,
+                    completed_at,
+                    completion_note: Some(note),
+                } if session_evidence
+                    && note
+                        .result_summary
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty()) =>
+                {
+                    let mut payload =
+                        serde_json::to_value(note).map_err(|e| CoreError::serde(e.to_string()))?;
+                    payload["completed_at"] = serde_json::json!(completed_at);
+                    (
+                        *task_id,
+                        EvidenceKind::CompletionNote,
+                        payload,
+                        *completed_at,
+                    )
+                }
+                _ => continue,
+            };
+            require_evidence(&self.evidence)?;
+            derived.push(Event::EvidenceRecorded {
+                evidence: daruma_domain::Evidence {
+                    id: daruma_shared::EvidenceId::new(),
+                    kind,
+                    scope: RuleScope::Task { id },
+                    actor: ActorRef::from_actor(&actor),
+                    authenticated_actor_id: authenticated_agent_id,
+                    reason: payload
+                        .get("reason")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or_default()
+                        .into(),
+                    payload,
+                    recorded_at: at,
+                    task_id: Some(id),
+                    project_id: None,
+                    plan_id: None,
+                    run_id: None,
+                    artifact_id: None,
+                    rule_id: None,
+                    target: (kind == EvidenceKind::CompletionNote)
+                        .then(|| EvidenceKind::COMPLETED_TRANSITION.to_owned()),
+                    doc_version: None,
+                    superseded_by: None,
+                },
+            });
+        }
+        events.extend(derived);
         self.append_plan_reconciliations(&mut events).await?;
         if events.is_empty() {
             return Ok(DispatchOutcome {
@@ -4706,6 +4799,10 @@ fn redelivered_create_comment_body(external_key: &str, task: &daruma_domain::New
             body.push_str("\nDescription: ");
             body.push_str(desc);
         }
+    }
+    for criterion in &task.acceptance_criteria {
+        body.push_str("\nAcceptance criterion: ");
+        body.push_str(criterion);
     }
     body
 }

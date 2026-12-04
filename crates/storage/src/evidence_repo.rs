@@ -78,6 +78,20 @@ impl EvidenceRepo {
         rows.iter().map(row_to_evidence).collect()
     }
 
+    pub async fn task_has_work_unit_criteria(&self, task: daruma_shared::TaskId) -> Result<bool> {
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT acceptance_json FROM work_units WHERE task_id = ? AND status != 'cancelled'",
+        )
+        .bind(task.to_string())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| CoreError::storage(e.to_string()))?;
+        Ok(rows.iter().any(|raw| {
+            serde_json::from_str::<Vec<String>>(raw)
+                .is_ok_and(|criteria| criteria.iter().any(|s| !s.trim().is_empty()))
+        }))
+    }
+
     /// Test attestations are task-local and revision-bound; payload actor labels are untrusted.
     pub async fn has_independent_test_verification(
         &self,
@@ -220,6 +234,12 @@ impl EvidenceRepo {
             (Some(_), _) => "AND (target = ? OR target IS NULL)",
             (None, _) => "",
         };
+        // A receipt for an accepted completion cannot authorize a later re-completion.
+        let current_transition = if kind == EvidenceKind::CompletionNote {
+            "AND target IS NOT ?"
+        } else {
+            ""
+        };
         let scope_clause = if scope_id.is_some() {
             "scope_id = ?"
         } else {
@@ -228,7 +248,7 @@ impl EvidenceRepo {
         let sql = format!(
             "SELECT target, doc_version, actor_id, actor_name, reason, payload FROM evidence \
              WHERE scope_kind = ? AND {scope_clause} AND kind = ? \
-             AND superseded_by IS NULL {target_clause} \
+             AND superseded_by IS NULL {target_clause} {current_transition} \
              ORDER BY recorded_at DESC, id DESC LIMIT 20"
         );
         let mut q = sqlx::query(&sql).bind(scope_kind);
@@ -239,6 +259,9 @@ impl EvidenceRepo {
         if let Some(t) = target {
             q = q.bind(t);
         }
+        if kind == EvidenceKind::CompletionNote {
+            q = q.bind(EvidenceKind::COMPLETED_TRANSITION);
+        }
         let rows = q
             .fetch_all(&self.pool)
             .await
@@ -246,11 +269,22 @@ impl EvidenceRepo {
 
         let mut reason = None;
         for row in rows {
+            let reason_value: String = row.try_get("reason").map_err(map_row_err)?;
+            let payload_json: String = row.try_get("payload").map_err(map_row_err)?;
+            let payload: serde_json::Value =
+                serde_json::from_str(&payload_json).map_err(|e| CoreError::serde(e.to_string()))?;
+            if matches!(
+                kind,
+                EvidenceKind::AcceptanceCriteriaDefined
+                    | EvidenceKind::OwnerAssigned
+                    | EvidenceKind::CompletionNote
+            ) && reason_value.trim().is_empty()
+                && !has_content(&payload)
+            {
+                reason.get_or_insert_with(|| "evidence has no supporting content".into());
+                continue;
+            }
             if let Some(fields) = required_fields.filter(|fields| !fields.is_empty()) {
-                let payload_json: String = row.try_get("payload").map_err(map_row_err)?;
-                let payload: serde_json::Value = serde_json::from_str(&payload_json)
-                    .map_err(|e| CoreError::serde(e.to_string()))?;
-                let reason_value: String = row.try_get("reason").map_err(map_row_err)?;
                 let actor_id: Option<String> = row.try_get("actor_id").map_err(map_row_err)?;
                 let actor_name: Option<String> = row.try_get("actor_name").map_err(map_row_err)?;
                 let doc_version: Option<String> =
@@ -259,9 +293,9 @@ impl EvidenceRepo {
                 if let Some(field) = fields
                     .iter()
                     .find(|field| match payload.get(field.as_str()) {
-                        Some(value) => value.is_null() || value.as_str() == Some(""),
+                        Some(value) => !has_content(value),
                         None => match field.as_str() {
-                            "reason" => reason_value.is_empty(),
+                            "reason" => reason_value.trim().is_empty(),
                             "actor" => {
                                 !actor_id.as_deref().is_some_and(|value| !value.is_empty())
                                     && !actor_name.as_deref().is_some_and(|value| !value.is_empty())
@@ -498,6 +532,16 @@ fn parse_opt_id<T: std::str::FromStr>(
     raw.map(|s| s.parse())
         .transpose()
         .map_err(|_| CoreError::storage(format!("bad {col}")))
+}
+
+pub fn has_content(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Null => false,
+        serde_json::Value::String(s) => !s.trim().is_empty(),
+        serde_json::Value::Array(values) => values.iter().any(has_content),
+        serde_json::Value::Object(values) => values.values().any(has_content),
+        _ => true,
+    }
 }
 
 fn map_row_err(e: sqlx::Error) -> CoreError {

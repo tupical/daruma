@@ -71,6 +71,9 @@ pub enum EvidenceReach {
 }
 
 impl EvidenceKind {
+    /// Auto-recorded completion proof describes one accepted transition.
+    pub const COMPLETED_TRANSITION: &'static str = "daruma:task_completed";
+
     /// Ceiling on how widely this kind of evidence may satisfy a rule.
     ///
     /// New kinds default to [`EvidenceReach::SelfOnly`] — widen deliberately,

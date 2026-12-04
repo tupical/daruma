@@ -464,6 +464,7 @@ async fn evidence_identity_is_authenticated_on_dedicated_and_command_routes() {
     .await;
     assert_eq!(status, StatusCode::OK, "{response}");
     let recorded = &response["data"][0]["payload"]["evidence"];
+    assert_eq!(recorded["actor"]["kind"], "user");
     assert_eq!(
         recorded["actor"]["id"],
         app.admin_agent_id.as_uuid().to_string()
@@ -472,4 +473,238 @@ async fn evidence_identity_is_authenticated_on_dedicated_and_command_routes() {
         recorded["authenticated_actor_id"],
         app.admin_agent_id.as_uuid().to_string()
     );
+}
+
+#[tokio::test]
+async fn claim_and_finish_use_only_task_scoped_session_evidence() {
+    use daruma_auth::{Capability, ProjectFilter};
+    let app = TestAppBuilder::default().rule_engine_gate().build().await;
+    let (project, _, _) = seed_scoped_entities(&app).await;
+    let owner = daruma_shared::AgentId::new();
+    let task = TaskId::new();
+    let empty = TaskId::new();
+    let materialize = |id, criteria: Value| {
+        json!({
+        "command": {"type":"materialize_plan",
+            "plan":{"title":"Acceptance", "project_id":project, "owner":{"kind":"user","id":owner},
+                "success_criteria":["Plan-wide goal"]},
+            "tasks":[{"id":id,"title":"Check output","acceptance_criteria":criteria}]},
+        "actor":{"kind":"user","id":owner}
+    }).to_string()
+    };
+    let (s, _) = json_post(
+        app.router.clone(),
+        &app.admin_token,
+        "/v1/commands",
+        &materialize(empty, json!([" \t"])),
+    )
+    .await;
+    assert!(!s.is_success());
+    assert!(app.state.tasks.get(empty).await.unwrap().is_none());
+    let (s, response) = json_post(
+        app.router.clone(),
+        &app.admin_token,
+        "/v1/commands",
+        &materialize(task, json!(["Output contains both records"])),
+    )
+    .await;
+    assert!(s.is_success(), "{response}");
+    let scope = RuleScope::Task { id: task };
+    let rows = app
+        .state
+        .evidence
+        .list_for_scope(&scope, false)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].actor.id, Some(app.admin_agent_id));
+    assert_eq!(
+        rows[0].payload["criteria"][0],
+        "Output contains both records"
+    );
+    for (key, trigger, requirement) in [
+        (
+            "criteria",
+            "task.before_start",
+            json!({"type":"acceptance_criteria_required"}),
+        ),
+        (
+            "owner",
+            "task.before_start",
+            json!({"type":"owner_required"}),
+        ),
+        (
+            "result",
+            "task.before_complete",
+            json!({"type":"completion_note","required_fields":["actor","completed_at","result_summary","related_artifacts"]}),
+        ),
+    ] {
+        let (s, r) = json_post(
+            app.router.clone(),
+            &app.admin_token,
+            "/v1/rules",
+            &json!({"rule":{"rule_key":key,"title":key,"message":key,"trigger":trigger,
+                "scope":{"kind":"task","id":task},"mode":"required","requirement":requirement}})
+            .to_string(),
+        )
+        .await;
+        assert!(s.is_success(), "{r}");
+    }
+    let (s, r) = json_post(
+        app.router.clone(),
+        &app.admin_token,
+        "/v1/claims",
+        &json!({"task_id":task,"agent_id":app.admin_agent_id,"ttl_secs":60}).to_string(),
+    )
+    .await;
+    assert!(s.is_success(), "{r}");
+    assert_eq!(
+        app.state.tasks.get(task).await.unwrap().unwrap().status,
+        daruma_domain::Status::Todo
+    );
+    let (s, r) = json_post(
+        app.router.clone(),
+        &app.admin_token,
+        "/v1/evidence",
+        &json!({
+            "evidence":{"kind":"owner_assigned","scope":scope,"payload":{"owner":owner}}
+        })
+        .to_string(),
+    )
+    .await;
+    assert!(s.is_success(), "{r}");
+    assert_eq!(
+        app.state.tasks.get(task).await.unwrap().unwrap().status,
+        daruma_domain::Status::InProgress
+    );
+    let (limited, _) = common::mint_pat(
+        &app.auth_store(),
+        [Capability::TaskWrite].into(),
+        ProjectFilter::All,
+    )
+    .await;
+    let finish = |summary, artifact| {
+        json!({"actor":{"kind":"user","id":owner},
+        "command":{"type":"complete_task","id":task,"note":{"result_summary":summary,
+            "actor":{"kind":"user","id":owner},"related_artifacts":[artifact]}}})
+        .to_string()
+    };
+    for (token, summary, artifact) in [
+        (&limited, "Both records matched", "results.csv"),
+        (&app.admin_token, "  ", "results.csv"),
+        (&app.admin_token, "Both records matched", " "),
+    ] {
+        let (s, r) = json_post(
+            app.router.clone(),
+            token,
+            "/v1/commands",
+            &finish(summary, artifact),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CONFLICT, "{r}");
+        if artifact.trim().is_empty() {
+            assert!(
+                r.to_string()
+                    .contains("evidence payload field `related_artifacts` is missing or empty"),
+                "{r}"
+            );
+        }
+        assert_eq!(
+            app.state
+                .evidence
+                .list_for_scope(&scope, false)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+    // HTTP binds the actor to the token. Exercise the same handler with a legacy anonymous actor.
+    let err = app
+        .state
+        .commands
+        .handler()
+        .handle_with_session_evidence(
+            Command::CompleteTask {
+                id: task,
+                note: Some(daruma_domain::CompletionNote {
+                    result_summary: Some("Both records matched".into()),
+                    related_artifacts: vec!["results.csv".into()],
+                    ..Default::default()
+                }),
+            },
+            Actor::user(),
+            app.admin_agent_id,
+            true,
+        )
+        .await
+        .expect_err("anonymous completion must fail the actor requirement");
+    assert!(
+        err.to_string()
+            .contains("evidence payload field `actor` is missing or empty"),
+        "{err}"
+    );
+    let (s, r) = json_post(
+        app.router.clone(),
+        &app.admin_token,
+        "/v1/commands",
+        &finish("Both records matched", "results.csv"),
+    )
+    .await;
+    assert!(s.is_success(), "{r}");
+    let rows = app
+        .state
+        .evidence
+        .list_for_scope(&scope, false)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].authenticated_actor_id, Some(app.admin_agent_id));
+    assert_eq!(rows[0].payload["actor"]["id"], json!(app.admin_agent_id));
+    assert_eq!(rows[0].payload["result_summary"], "Both records matched");
+    let (s, r) = json_post(
+        app.router.clone(),
+        &app.admin_token,
+        "/v1/commands",
+        &json!({"command":{"type":"set_status","id":task,"status":"in_progress","force":true}})
+            .to_string(),
+    )
+    .await;
+    assert!(s.is_success(), "{r}");
+    let (s, r) = json_post(
+        app.router.clone(),
+        &app.admin_token,
+        "/v1/commands",
+        &finish("", ""),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT, "{r}");
+}
+
+#[tokio::test]
+async fn existing_work_unit_criteria_apply_only_to_their_task() {
+    let app = TestAppBuilder::default().rule_engine_gate().build().await;
+    let (_, _, task) = seed_scoped_entities(&app).await;
+    let (_, _, other) = seed_scoped_entities(&app).await;
+    let (s,r) = json_post(app.router.clone(), &app.admin_token, "/v1/rules",
+        &json!({"rule":{"scope":{"kind":"task","id":task},"rule_key":"criteria","title":"Criteria",
+            "trigger":"task.before_start","requirement":{"type":"acceptance_criteria_required"},"mode":"required"}}).to_string()).await;
+    assert!(s.is_success(), "{r}");
+    for (id, criterion, expected) in [
+        (other, "Real criterion", StatusCode::CONFLICT),
+        (task, " \t", StatusCode::CONFLICT),
+        (task, "Compare both records", StatusCode::OK),
+    ] {
+        let (s,r) = json_post(app.router.clone(), &app.admin_token, "/v1/commands",
+            &json!({"command":{"type":"create_work_unit","work_unit":{"task_id":id,"title":"Compare","acceptance":[criterion]}}}).to_string()).await;
+        assert!(s.is_success(), "{r}");
+        let (s, r) = json_post(
+            app.router.clone(),
+            &app.admin_token,
+            "/v1/commands",
+            &json!({"command":{"type":"set_status","id":task,"status":"in_progress"}}).to_string(),
+        )
+        .await;
+        assert_eq!(s, expected, "{r}");
+    }
 }

@@ -103,6 +103,9 @@ pub struct GateCheck {
     /// gate can walk a staged plan's ancestry before its row exists.
     #[serde(skip)]
     pub pending_plans: Vec<(PlanId, Option<PlanId>)>,
+    /// Evidence derived for this task in the same uncommitted command batch.
+    #[serde(skip)]
+    pub pending_evidence: Option<daruma_domain::Evidence>,
     /// Final status the same batch gives each task it transitions, so a
     /// state-based requirement (`wip_limit`) counts the batch, not only the
     /// projection: `BulkSetStatus` starting two tasks must see both.
@@ -128,6 +131,7 @@ impl GateCheck {
             pending_plan_ids: Vec::new(),
             pending_plans: Vec::new(),
             pending_statuses: Vec::new(),
+            pending_evidence: None,
         }
     }
 }
@@ -243,8 +247,14 @@ pub fn derive_gate_checks(events: &[Event]) -> Vec<GateCheck> {
     let mut staged_plans: Vec<(PlanId, Option<PlanId>)> = Vec::new();
     let mut staged_memberships: Vec<(TaskId, PlanId)> = Vec::new();
     let mut staged_statuses: Vec<(TaskId, Status)> = Vec::new();
+    let mut evidence_by_task = std::collections::HashMap::new();
     for event in events {
         match event {
+            Event::EvidenceRecorded { evidence } => {
+                if let daruma_domain::RuleScope::Task { id } = evidence.scope {
+                    evidence_by_task.insert(id, evidence);
+                }
+            }
             Event::PlanCreated { plan } => staged_plans.push((plan.id, plan.parent_plan_id)),
             Event::PlanTaskAdded {
                 plan_id, task_id, ..
@@ -260,6 +270,7 @@ pub fn derive_gate_checks(events: &[Event]) -> Vec<GateCheck> {
     let mut checks = derive_checks(events);
     for check in &mut checks {
         if let Some(task_id) = check.task_id {
+            check.pending_evidence = evidence_by_task.get(&task_id).copied().cloned();
             check.pending_plan_ids = staged_memberships
                 .iter()
                 .filter(|(task, _)| *task == task_id)

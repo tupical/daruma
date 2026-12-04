@@ -81,6 +81,7 @@ impl RuleEngineGate {
         &self,
         rule: &Rule,
         chain: &[RuleScope],
+        pending: Option<&daruma_domain::Evidence>,
     ) -> Result<EvidenceCheck> {
         let Some(evidence) = &self.evidence else {
             return Ok(EvidenceCheck::default());
@@ -118,9 +119,65 @@ impl RuleEngineGate {
             });
         }
         let (kind, target, required_fields, min_version) = requirement_evidence(&rule.requirement);
-        evidence
+        let mut missing_field = None;
+        if let Some(RuleScope::Task { id }) = chain.last() {
+            if kind == EvidenceKind::AcceptanceCriteriaDefined
+                && evidence.task_has_work_unit_criteria(*id).await?
+            {
+                return Ok(EvidenceCheck {
+                    satisfied: true,
+                    reason: None,
+                });
+            }
+            if let Some(record) = pending.filter(|r| {
+                r.kind == kind
+                    && matches!(
+                        kind,
+                        EvidenceKind::AcceptanceCriteriaDefined | EvidenceKind::CompletionNote
+                    )
+            }) {
+                missing_field = required_fields.unwrap_or_default().iter().find(|field| {
+                    let payload_has_content = || {
+                        record
+                            .payload
+                            .get(field.as_str())
+                            .is_some_and(daruma_storage::evidence_repo::has_content)
+                    };
+                    match field.as_str() {
+                        "actor" => {
+                            record.actor.id.is_none()
+                                && record
+                                    .actor
+                                    .name
+                                    .as_deref()
+                                    .unwrap_or_default()
+                                    .trim()
+                                    .is_empty()
+                        }
+                        "reason" => record.reason.trim().is_empty() && !payload_has_content(),
+                        "doc_version" => {
+                            record.doc_version.as_deref().unwrap_or_default().is_empty()
+                        }
+                        "target" => record.target.is_none(),
+                        _ => !payload_has_content(),
+                    }
+                });
+                if missing_field.is_none() {
+                    return Ok(EvidenceCheck {
+                        satisfied: true,
+                        reason: None,
+                    });
+                }
+            }
+        }
+        let mut check = evidence
             .has_live_evidence(chain, kind, target.as_deref(), required_fields, min_version)
-            .await
+            .await?;
+        if !check.satisfied && check.reason.is_none() {
+            check.reason = missing_field
+                .map(|field| format!("evidence payload field `{field}` is missing or empty"));
+        }
+        Ok(check)
     }
 
     /// `wip_limit` read model (ADR-0015): the tasks holding a WIP slot of the
@@ -320,7 +377,8 @@ impl LifecycleGate for RuleEngineGate {
                             }),
                         }
                 } else {
-                    self.requirement_satisfied(&rule, chain).await?
+                    self.requirement_satisfied(&rule, chain, check.pending_evidence.as_ref())
+                        .await?
                 };
                 if evidence_check.satisfied {
                     continue;
@@ -742,7 +800,9 @@ fn unblock_hint(
         "reach": reach_str(reach),
         "evidence": evidence,
     });
-    if advised.is_none() {
+    if trigger == TriggerEvent::TaskCreated && kind == EvidenceKind::AcceptanceCriteriaDefined {
+        hint["note"] = json!("provide non-empty tasks[].acceptance_criteria during materialization with project:write");
+    } else if advised.is_none() {
         hint["note"] = json!(if rule.override_allowed {
             "unsatisfiable before creation; requires override"
         } else {

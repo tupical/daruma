@@ -804,7 +804,6 @@ async fn handle_dispatch(
 
     // WS frames carry no client actor: with or without `actor_strict` the
     // bearer token decides.
-    let resolved_actor = auth.actor();
     let mut reserved_client_event_id = None;
     if let Some(client_event_id) = client_event_id {
         match reserve_or_ack_cached(state, out_tx, client_event_id).await {
@@ -815,17 +814,9 @@ async fn handle_dispatch(
         }
     }
 
-    match state
-        .hub
-        .handle_command(
-            command,
-            resolved_actor,
-            auth.agent_id,
-            auth.scope.capabilities.has(Capability::Admin),
-        )
-        .await
-    {
-        Ok(envelopes) => {
+    match crate::routes::dispatch_session_command(state, auth, command, None).await {
+        Ok(outcome) => {
+            let envelopes = outcome.events;
             if let (Some(client_event_id), Some(last)) =
                 (reserved_client_event_id, envelopes.last())
             {

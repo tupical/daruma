@@ -4010,18 +4010,7 @@ async fn dispatch_command(
         // Lifecycle-gate warnings (docs/LIFECYCLE_RULES_SPEC.md §1.5) ride the
         // same `warnings` channel; blocked checks surface as a Conflict error
         // ("rule_blocked: …") from dispatch itself.
-        let outcome = state
-            .commands
-            .dispatch_authenticated_with_warnings(
-                envelope.command,
-                // Same rule as the typed routes: under `actor_strict` the
-                // envelope actor is ignored and the token decides; without it
-                // an explicit envelope actor wins and a missing one falls
-                // back to the token.
-                actor_from(&auth, envelope.actor),
-                auth.agent_id,
-                auth.scope.capabilities.has(Capability::Admin),
-            )
+        let outcome = dispatch_session_command(&state, &auth, envelope.command, envelope.actor)
             .await
             .map_err(ApiError::from)?;
         warnings.extend(outcome.warnings);
@@ -5847,6 +5836,42 @@ fn actor_from(auth: &AuthContext, client_actor: Option<Actor>) -> Actor {
             .map(|actor| actor.or_client(auth.client.as_deref()))
             .unwrap_or_else(|| auth.actor())
     }
+}
+
+/// Called after each transport's capability and project-scope checks.
+pub(crate) async fn dispatch_session_command(
+    state: &AppState,
+    auth: &AuthContext,
+    command: Command,
+    supplied_actor: Option<Actor>,
+) -> daruma_shared::Result<daruma_core::lifecycle_gate::DispatchOutcome> {
+    let admin = auth.scope.capabilities.has(Capability::Admin);
+    let session_authored = match &command {
+        Command::MaterializePlan { .. } | Command::CompleteTask { note: Some(_), .. } => true,
+        Command::CreateTask { task } => !task.acceptance_criteria.is_empty(),
+        Command::SplitTask { subtasks, .. } => {
+            subtasks.iter().any(|t| !t.acceptance_criteria.is_empty())
+        }
+        Command::CreateWorkUnit { work_unit } => !work_unit.acceptance.is_empty(),
+        Command::RecordEvidence { .. } => true,
+        _ => false,
+    };
+    let actor = if session_authored {
+        auth.actor()
+    } else {
+        actor_from(auth, supplied_actor)
+    };
+    if session_authored && auth.scope.capabilities.has(Capability::ProjectWrite) {
+        return state
+            .commands
+            .handler()
+            .handle_with_session_evidence(command, actor, auth.agent_id, admin)
+            .await;
+    }
+    state
+        .commands
+        .dispatch_authenticated_with_warnings(command, actor, auth.agent_id, admin)
+        .await
 }
 
 fn capability_for_command(cmd: &Command) -> Capability {

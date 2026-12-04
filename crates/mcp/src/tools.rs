@@ -3946,6 +3946,7 @@ fn schema_plan_materialize() -> Value {
                         "description": {"type":"string"},
                         "priority": {"type":"string","enum":["p0","p1","p2","p3"]},
                         "due_at": {"type":"string","description":"RFC3339 timestamp."},
+                        "acceptance_criteria": {"type":"array","items":{"type":"string"}},
                         "external_key": {"type":"string","description":"Workspace-unique idempotency key: a repeat reuses the task, appends the new context as a comment, and attaches it to this plan."}
                     },
                     "required":["title"]

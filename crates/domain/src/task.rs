@@ -254,6 +254,9 @@ impl Task {
 /// Input for creating a task. Most fields optional.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct NewTask {
+    /// Structured task-scoped criteria recorded on intake.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acceptance_criteria: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<TaskId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -298,6 +301,7 @@ impl NewTask {
             triage_state: None,
             due_at: None,
             external_key: None,
+            acceptance_criteria: Vec::new(),
             source_event_id: None,
         }
     }

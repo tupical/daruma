@@ -1105,6 +1105,7 @@ async fn required_fields_reject_incomplete_evidence_and_explain_why() {
         task_title: None,
         pending_plan_ids: vec![],
         pending_plans: vec![],
+        pending_evidence: None,
         pending_statuses: vec![],
     };
     let GateDecision::Blocked { details, .. } = stack
@@ -1176,6 +1177,7 @@ async fn read_artifact_min_version_is_enforced_numerically() {
             task_title: None,
             pending_plan_ids: vec![],
             pending_plans: vec![],
+            pending_evidence: None,
             pending_statuses: vec![],
         };
         let decision = stack
@@ -2166,6 +2168,7 @@ async fn blocked_details_keep_outcomes_beside_unblock_hints() {
         task_title: None,
         pending_plan_ids: vec![],
         pending_plans: vec![],
+        pending_evidence: None,
         pending_statuses: vec![],
     };
 
@@ -3522,6 +3525,7 @@ async fn cyclic_plan_ancestry_fails_closed() {
         task_title: None,
         pending_plan_ids: vec![],
         pending_plans: vec![],
+        pending_evidence: None,
         pending_statuses: vec![],
     };
     check.pending_plans = vec![(a, Some(b)), (b, Some(a))];
@@ -3892,6 +3896,7 @@ fn start_check(task: TaskId) -> GateCheck {
         task_title: None,
         pending_plan_ids: vec![],
         pending_plans: vec![],
+        pending_evidence: None,
         pending_statuses: vec![],
     }
 }
