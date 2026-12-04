@@ -1617,15 +1617,21 @@ fn materialized_ids(result: &Value, args: &Map<String, Value>) -> (Option<String
         .cloned()
         .unwrap_or_default();
     let mut plan_id = None;
-    let mut added = Vec::new();
-    let mut created = Vec::new();
+    let mut task_ids = Vec::new();
     for event in &events {
         let payload = &event["payload"];
         match payload["type"].as_str() {
             Some("plan_task_added") => {
                 plan_id = plan_id.or_else(|| payload["plan_id"].as_str().map(str::to_string));
                 if let Some(id) = payload["task_id"].as_str() {
-                    added.push(id.to_string());
+                    task_ids.push(id.to_string());
+                }
+            }
+            // Redelivered external_key already in this plan: the batch
+            // records its comment without emitting another membership event.
+            Some("task_commented") => {
+                if let Some(id) = payload["task_id"].as_str() {
+                    task_ids.push(id.to_owned());
                 }
             }
             Some("plan_created") => {
@@ -1633,7 +1639,7 @@ fn materialized_ids(result: &Value, args: &Map<String, Value>) -> (Option<String
             }
             Some("task_created") => {
                 if let Some(id) = payload["task"]["id"].as_str() {
-                    created.push(id.to_string());
+                    task_ids.push(id.to_string());
                 }
                 plan_id =
                     plan_id.or_else(|| payload["task"]["plan_id"].as_str().map(str::to_string));
@@ -1647,7 +1653,6 @@ fn materialized_ids(result: &Value, args: &Map<String, Value>) -> (Option<String
             .and_then(Value::as_str)
             .map(str::to_string)
     });
-    let mut task_ids = if added.is_empty() { created } else { added };
     let mut seen = HashSet::new();
     task_ids.retain(|id| seen.insert(id.clone()));
     (plan_id, task_ids)
@@ -1686,6 +1691,13 @@ async fn dispatch_tool(client: &ApiClient, name: &str, arguments: Value) -> anyh
                  Use `daruma_plan_materialize` with the plan and its tasks (ADR-0007)."
         )),
         "daruma_plan_materialize" => {
+            let key = args
+                .get("client_command_id")
+                .map(|v| serde_json::from_value::<uuid::Uuid>(v.clone()))
+                .transpose()?;
+            if key.is_some() && args.get("claim").is_some_and(|v| !v.is_null()) {
+                anyhow::bail!("client_command_id cannot be combined with claim");
+            }
             let plan_args = args
                 .get("plan")
                 .and_then(|v| v.as_object())
@@ -1711,7 +1723,10 @@ async fn dispatch_tool(client: &ApiClient, name: &str, arguments: Value) -> anyh
                         .pointer("/plan/project_id")
                         .and_then(Value::as_str)
                         .ok_or_else(|| anyhow::anyhow!("plan {id}: response has no project_id"))?;
-                    let stored_title = resp.pointer("/plan/title").and_then(Value::as_str);
+                    let stored_title = resp
+                        .pointer("/plan/title")
+                        .and_then(Value::as_str)
+                        .filter(|_| key.is_none());
                     (
                         title.or(stored_title).unwrap_or_default().to_string(),
                         project_id.to_string(),
@@ -1773,7 +1788,7 @@ async fn dispatch_tool(client: &ApiClient, name: &str, arguments: Value) -> anyh
                 command["plan_id"] = json!(id);
             }
             let claim = args.get("claim").filter(|claim| !claim.is_null()).cloned();
-            let result = client.post_command(command).await?;
+            let result = client.post_command_with_id(command, key).await?;
             match claim {
                 Some(claim) => Ok(claim_after_materialize(client, &args, &claim, result).await),
                 None => Ok(result),
@@ -3920,6 +3935,7 @@ fn schema_plan_materialize() -> Value {
     json!({
         "type":"object",
         "properties": {
+            "client_command_id": {"type":"string","format":"uuid","description":"Replay for 7 days. Incompatible with claim."},
             "plan": {
                 "type":"object",
                 "properties": {

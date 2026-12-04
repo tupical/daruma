@@ -3284,7 +3284,8 @@ async fn artifact_impact(
         ))));
     }
 
-    let _graph_guard = state.current_workspace_graph()
+    let _graph_guard = state
+        .current_workspace_graph()
         .await
         .map_err(ApiError::from)?;
     let node_id = format!("artifact:{id}");
@@ -3660,7 +3661,8 @@ async fn audit_duplicate_tasks(
     let project_id = parse_project_id(&q.project_id)?;
     let threshold = q.threshold.unwrap_or(-1.0);
     let limit = q.limit.unwrap_or(20).clamp(1, 200);
-    let _graph_guard = state.current_workspace_graph()
+    let _graph_guard = state
+        .current_workspace_graph()
         .await
         .map_err(ApiError::from)?;
     let pairs = state
@@ -3976,6 +3978,67 @@ async fn dispatch_command(
     // Idempotency (Linear A.1): claim the key before the mutation runs so a
     // concurrent retry replays this result instead of executing again.
     let ccid = envelope.client_command_id;
+    if let (Some(id), Command::MaterializePlan { plan, plan_id, .. }) = (ccid, &envelope.command) {
+        use sha2::{Digest, Sha256};
+        if !auth.scope.projects.allows(Some(plan.project_id)) {
+            return Err(CoreError::forbidden("materialize project outside token scope").into());
+        }
+        if let Some(plan_id) = plan_id {
+            let existing = state
+                .plans
+                .get(*plan_id)
+                .await?
+                .ok_or_else(|| CoreError::not_found(format!("plan {plan_id}")))?;
+            if existing.project_id != plan.project_id {
+                return Err(CoreError::forbidden("materialize project mismatch").into());
+            }
+        }
+        let mut payload =
+            serde_json::to_value(&envelope.command).map_err(|e| CoreError::serde(e.to_string()))?;
+        payload.sort_all_objects();
+        let actor = auth.actor();
+        let key = daruma_core::handler::MaterializeKey {
+            id,
+            scope: json!([
+                auth.tenant_id,
+                auth.token_kind,
+                actor.principal_id(),
+                daruma_events::envelope::current_logical_agent(),
+                plan.project_id
+            ])
+            .to_string(),
+            fingerprint: hex::encode(Sha256::digest(payload.to_string())),
+        };
+        let write_evidence = auth.scope.capabilities.has(Capability::ProjectWrite);
+        if !write_evidence
+            && matches!(&envelope.command, Command::MaterializePlan { tasks, .. } if tasks.iter().any(|t| !t.acceptance_criteria.is_empty()))
+        {
+            return Err(
+                CoreError::forbidden("task criteria require authenticated project:write").into(),
+            );
+        }
+        let outcome = state
+            .commands
+            .handler()
+            .materialize_with_key(
+                envelope.command,
+                actor,
+                auth.agent_id,
+                auth.scope.capabilities.has(Capability::Admin),
+                write_evidence,
+                &key,
+            )
+            .await?;
+        let last = outcome.events.last();
+        return Ok(Json(MutationResponse {
+            success: true,
+            event_id: last.map(|e| e.id),
+            event_seq: last.map(|e| e.seq),
+            data: json!(outcome.events),
+            warnings: outcome.warnings,
+            client_command_id: ccid,
+        }));
+    }
     let claim = claim_client_command_id(&state, ccid).await?;
     if let CommandIdClaim::Replay {
         event_id,

@@ -255,7 +255,18 @@ impl ApiClient {
     /// so emitted events carry `Actor::Agent { name: "mcp" }` instead of
     /// falling back to the serde-default `Actor::User`.
     pub async fn post_command(&self, command: Value) -> anyhow::Result<Value> {
-        let body = json!({ "command": command, "actor": self.actor_json() });
+        self.post_command_with_id(command, None).await
+    }
+
+    pub(crate) async fn post_command_with_id(
+        &self,
+        command: Value,
+        key: Option<uuid::Uuid>,
+    ) -> anyhow::Result<Value> {
+        let mut body = json!({ "command": command, "actor": self.actor_json() });
+        if let Some(key) = key {
+            body["client_command_id"] = json!(key);
+        }
         let resp = self.post_json("/v1/commands", body).await?;
         Ok(enrich_mutation_response(resp))
     }

@@ -34,6 +34,35 @@ use crate::lifecycle_gate::{
 };
 use daruma_events::event::RuleDecision as EventRuleDecision;
 
+pub struct MaterializeKey {
+    pub scope: String,
+    pub id: uuid::Uuid,
+    pub fingerprint: String,
+}
+
+fn storage_error(e: sqlx::Error) -> CoreError {
+    CoreError::storage(e.to_string())
+}
+
+impl MaterializeKey {
+    async fn lookup<'e>(
+        &self,
+        executor: impl sqlx::SqliteExecutor<'e>,
+    ) -> Result<Option<DispatchOutcome>> {
+        let row: Option<(String, String)> = sqlx::query_as("SELECT fingerprint,result_json FROM materialize_receipts WHERE scope=? AND client_command_id=? AND expires_at > unixepoch()")
+            .bind(&self.scope).bind(self.id.to_string()).fetch_optional(executor).await.map_err(storage_error)?;
+        let Some((fingerprint, json)) = row else {
+            return Ok(None);
+        };
+        if fingerprint != self.fingerprint {
+            return Err(CoreError::conflict("client_command_id_payload_mismatch"));
+        }
+        serde_json::from_str(&json)
+            .map(Some)
+            .map_err(|e| CoreError::serde(e.to_string()))
+    }
+}
+
 /// Validator for the `audit` project setting, see
 /// [`CommandHandler::with_audit_settings_validator`].
 pub type AuditSettingsValidator =
@@ -454,7 +483,7 @@ impl CommandHandler {
         cmd: Command,
         actor: Actor,
     ) -> Result<DispatchOutcome> {
-        self.handle_with_run_owner(cmd, actor, None, false, false)
+        self.handle_with_run_owner(cmd, actor, None, false, false, None)
             .await
     }
 
@@ -467,8 +496,15 @@ impl CommandHandler {
         authenticated_agent_id: AgentId,
         is_admin: bool,
     ) -> Result<DispatchOutcome> {
-        self.handle_with_run_owner(cmd, actor, Some(authenticated_agent_id), is_admin, false)
-            .await
+        self.handle_with_run_owner(
+            cmd,
+            actor,
+            Some(authenticated_agent_id),
+            is_admin,
+            false,
+            None,
+        )
+        .await
     }
 
     /// The transport has checked both the command capability and project:write.
@@ -479,8 +515,48 @@ impl CommandHandler {
         authenticated_agent_id: AgentId,
         is_admin: bool,
     ) -> Result<DispatchOutcome> {
-        self.handle_with_run_owner(cmd, actor, Some(authenticated_agent_id), is_admin, true)
-            .await
+        self.handle_with_run_owner(
+            cmd,
+            actor,
+            Some(authenticated_agent_id),
+            is_admin,
+            true,
+            None,
+        )
+        .await
+    }
+
+    /// Replay only a materialization issued in the authenticated request scope.
+    pub async fn materialize_with_key(
+        &self,
+        cmd: Command,
+        actor: Actor,
+        agent: AgentId,
+        is_admin: bool,
+        session_evidence: bool,
+        key: &MaterializeKey,
+    ) -> Result<DispatchOutcome> {
+        if !matches!(cmd, Command::MaterializePlan { .. }) {
+            return Err(CoreError::validation("expected materialize_plan"));
+        }
+        let result = self
+            .handle_with_run_owner(
+                cmd,
+                actor,
+                Some(agent),
+                is_admin,
+                session_evidence,
+                Some(key),
+            )
+            .await;
+        // Another handler may have committed between our receipt lookup and
+        // validation (e.g. the winner's new plan now requires a plan choice).
+        if result.is_err() {
+            if let Some(replay) = key.lookup(self.projects.pool()).await? {
+                return Ok(replay);
+            }
+        }
+        result
     }
 
     async fn handle_with_run_owner(
@@ -490,6 +566,7 @@ impl CommandHandler {
         authenticated_agent_id: Option<AgentId>,
         is_admin: bool,
         session_evidence: bool,
+        key: Option<&MaterializeKey>,
     ) -> Result<DispatchOutcome> {
         // Evidence must be attributed to the authenticated principal, never to
         // a client-asserted actor: the payload actor is untrusted for
@@ -541,6 +618,11 @@ impl CommandHandler {
         // ponytail: атомарность авто-parent держится на одном экземпляре handler; в облаке handler на запрос → гонка может дать два корня, дальше детерминированно выбирается ранний (created_at,id). Межпроцессный лок/UNIQUE — если это станет проблемой.
         // ponytail: то же для цепочки источников (ADR-0009): два handler-а могут одновременно связать один узел с разными upstream — проекция COALESCE оставит первую связь, а проигравший получит не ту цепочку без сигнала (warning/409 не будет). Лечится тем же межпроцессным локом.
         let _plan_run_guard = self.plan_run_lifecycle.lock().await;
+        if let Some(key) = key {
+            if let Some(outcome) = key.lookup(self.projects.pool()).await? {
+                return Ok(outcome);
+            }
+        }
         if self
             .is_completed_run_retry(&cmd, authenticated_agent_id)
             .await?
@@ -855,6 +937,85 @@ impl CommandHandler {
                 Event::TaskClosed { .. } | Event::TaskReopened { .. } | Event::TaskDeleted { .. }
             )
         });
+
+        if materialising {
+            let pool = self.projects.pool();
+            let mut tx = pool
+                .begin_with("BEGIN IMMEDIATE")
+                .await
+                .map_err(storage_error)?;
+            if let Some(key) = key {
+                if let Some(outcome) = key.lookup(&mut *tx).await? {
+                    return Ok(outcome);
+                }
+                // Older REST materializations stored only the last event. Its scope
+                // and payload cannot be verified, so a rolling upgrade must not rerun it.
+                let legacy: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM processed_command_ids WHERE client_command_id=? AND julianday(created_at)>julianday('now','-7 days'))")
+                    .bind(key.id.to_string()).fetch_one(&mut *tx).await.map_err(storage_error)?;
+                if legacy {
+                    return Err(CoreError::conflict("client_command_id_legacy_receipt"));
+                }
+            }
+            let mut events = Vec::with_capacity(envelopes.len());
+            for envelope in envelopes {
+                if let Event::TaskCreated { task } = &envelope.payload {
+                    let id = task
+                        .id
+                        .ok_or_else(|| CoreError::validation("materialized task requires id"))?;
+                    let exists: bool =
+                        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?)")
+                            .bind(id.to_string())
+                            .fetch_one(&mut *tx)
+                            .await
+                            .map_err(storage_error)?;
+                    if exists {
+                        return Err(CoreError::conflict(format!("task {id} already exists")));
+                    }
+                }
+                let event = daruma_storage::SqliteEventStore::append_tx(&mut tx, envelope).await?;
+                self.tasks.apply_event_tx(&mut tx, &event).await?;
+                self.comments.apply_event_tx(&mut tx, &event).await?;
+                self.activity.apply_event_tx(&mut tx, &event).await?;
+                daruma_storage::PlanRepo::apply_materialize_tx(&mut tx, &event).await?;
+                match &event.payload {
+                    Event::EvidenceRecorded { evidence } => {
+                        EvidenceRepo::insert_on(&mut *tx, evidence).await?
+                    }
+                    Event::SourceUpserted { .. }
+                    | Event::PlanSourceSet { .. }
+                    | Event::PlanCreated { .. }
+                    | Event::PlanStatusChanged { .. }
+                    | Event::TaskCreated { .. }
+                    | Event::TaskUpdated { .. }
+                    | Event::PlanTaskAdded { .. }
+                    | Event::TaskCommented { .. }
+                    | Event::CommentAdded { .. }
+                    | Event::OperationalMetricRecorded { .. }
+                    | Event::RuleFired { .. } => {}
+                    _ => return Err(CoreError::storage("unsupported materialize projection")),
+                }
+                events.push(event);
+            }
+            let outcome = DispatchOutcome { events, warnings };
+            if let Some(key) = key {
+                let json =
+                    serde_json::to_string(&outcome).map_err(|e| CoreError::serde(e.to_string()))?;
+                sqlx::query("DELETE FROM materialize_receipts WHERE expires_at <= unixepoch()")
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(storage_error)?;
+                sqlx::query("INSERT INTO materialize_receipts(scope,client_command_id,fingerprint,result_json,expires_at) VALUES(?,?,?,?,unixepoch()+604800)")
+                    .bind(&key.scope).bind(key.id.to_string()).bind(&key.fingerprint).bind(json)
+                    .execute(&mut *tx).await.map_err(storage_error)?;
+            }
+            tx.commit().await.map_err(storage_error)?;
+            for event in &outcome.events {
+                self.spawn_search_index(event.clone());
+                self.bus.publish(event.clone());
+            }
+            self.auto_append_logs(&outcome.events).await;
+            return Ok(outcome);
+        }
 
         let persisted = if owned_start {
             self.claims
@@ -4873,9 +5034,7 @@ fn validate_pipeline_target(position: &daruma_domain::PipelinePosition) -> Resul
 mod tests {
     use super::*;
     use async_trait::async_trait;
-    use daruma_domain::{
-        Actor, AgentSession, NewTask, Plan, PlanStatus as PS, PlanTask, Run, SessionArtifactKind,
-    };
+    use daruma_domain::{Actor, AgentSession, NewTask, PlanStatus as PS, Run, SessionArtifactKind};
     use daruma_events::{Event, EventStore};
     use daruma_shared::{EventId, ProjectId, RunId, TaskId};
     use daruma_storage::{
@@ -4913,141 +5072,6 @@ mod tests {
     }
 
     // ── In-memory stub repos ──────────────────────────────────────────────────
-
-    #[derive(Default)]
-    struct MemPlanRepo {
-        plans: Mutex<HashMap<PlanId, Plan>>,
-        plan_tasks: Mutex<HashMap<PlanId, Vec<PlanTask>>>,
-    }
-
-    #[async_trait]
-    impl PlanRepository for MemPlanRepo {
-        async fn list_children(&self, parent: PlanId) -> daruma_shared::Result<Vec<Plan>> {
-            Ok(self
-                .plans
-                .lock()
-                .unwrap()
-                .values()
-                .filter(|plan| plan.parent_plan_id == Some(parent))
-                .cloned()
-                .collect())
-        }
-
-        async fn get(&self, id: PlanId) -> daruma_shared::Result<Option<Plan>> {
-            Ok(self.plans.lock().unwrap().get(&id).cloned())
-        }
-
-        async fn list_plan_tasks_ordered(
-            &self,
-            plan_id: PlanId,
-        ) -> daruma_shared::Result<Vec<PlanTask>> {
-            let mut v = self
-                .plan_tasks
-                .lock()
-                .unwrap()
-                .get(&plan_id)
-                .cloned()
-                .unwrap_or_default();
-            v.sort_by_key(|t| t.position);
-            Ok(v)
-        }
-
-        async fn get_source(
-            &self,
-            _source_ref: &str,
-        ) -> daruma_shared::Result<Option<daruma_domain::SourceNode>> {
-            Ok(None)
-        }
-
-        async fn source_descendants(
-            &self,
-            source_ref: &str,
-        ) -> daruma_shared::Result<(Vec<String>, usize)> {
-            Ok((vec![source_ref.to_string()], 0))
-        }
-
-        async fn earliest_by_source_ref(
-            &self,
-            project_id: daruma_shared::ProjectId,
-            source_ref: &str,
-        ) -> daruma_shared::Result<Option<PlanId>> {
-            Ok(self
-                .plans
-                .lock()
-                .unwrap()
-                .values()
-                .filter(|p| {
-                    p.project_id == project_id
-                        && p.archived_at.is_none()
-                        && p.source_ref.as_deref() == Some(source_ref)
-                })
-                .min_by_key(|p| (p.created_at, p.id.to_string()))
-                .map(|p| p.id))
-        }
-
-        async fn list_plans_for_task(&self, task_id: TaskId) -> daruma_shared::Result<Vec<PlanId>> {
-            let guard = self.plan_tasks.lock().unwrap();
-            let plan_ids = guard
-                .iter()
-                .filter_map(|(plan_id, tasks)| {
-                    if tasks.iter().any(|t| t.task_id == task_id) {
-                        Some(*plan_id)
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            Ok(plan_ids)
-        }
-
-        async fn apply_event(&self, env: &EventEnvelope) -> daruma_shared::Result<()> {
-            match &env.payload {
-                Event::PlanCreated { plan } => {
-                    self.plans.lock().unwrap().insert(plan.id, plan.clone());
-                }
-                Event::PlanStatusChanged { plan_id, to, .. } => {
-                    if let Some(p) = self.plans.lock().unwrap().get_mut(plan_id) {
-                        p.status = *to;
-                    }
-                }
-                Event::PlanArchived { plan_id, at } => {
-                    if let Some(p) = self.plans.lock().unwrap().get_mut(plan_id) {
-                        p.archived_at = Some(*at);
-                        p.status = PS::Abandoned;
-                    }
-                }
-                Event::PlanDeleted { plan_id, .. } => {
-                    self.plan_tasks.lock().unwrap().remove(plan_id);
-                    self.plans.lock().unwrap().remove(plan_id);
-                }
-                Event::PlanTaskAdded {
-                    plan_id,
-                    task_id,
-                    position,
-                    depends_on,
-                } => {
-                    self.plan_tasks
-                        .lock()
-                        .unwrap()
-                        .entry(*plan_id)
-                        .or_default()
-                        .push(PlanTask {
-                            plan_id: *plan_id,
-                            task_id: *task_id,
-                            position: *position,
-                            depends_on: depends_on.clone(),
-                        });
-                }
-                Event::PlanTaskRemoved { plan_id, task_id } => {
-                    if let Some(tasks) = self.plan_tasks.lock().unwrap().get_mut(plan_id) {
-                        tasks.retain(|t| t.task_id != *task_id);
-                    }
-                }
-                _ => {}
-            }
-            Ok(())
-        }
-    }
 
     #[derive(Default)]
     struct MemRunRepo {
@@ -5259,10 +5283,10 @@ mod tests {
         }
     }
 
-    /// Build a full handler with all stub repos wired.
+    /// Use the same SQLite plan projection as the materialization transaction.
     async fn build_plan_stack() -> (
         CommandHandler,
-        Arc<MemPlanRepo>,
+        Arc<PlanRepo>,
         Arc<MemRunRepo>,
         Arc<MemSessionRepo>,
         Arc<MemExtRefRepo>,
@@ -5278,7 +5302,7 @@ mod tests {
         let activity = Arc::new(ActivityRepo::new(pool.clone()));
         let bus = EventBus::default();
 
-        let plans = Arc::new(MemPlanRepo::default());
+        let plans = Arc::new(PlanRepo::new(pool.clone()));
         let runs = Arc::new(MemRunRepo::default());
         let sessions = Arc::new(MemSessionRepo::default());
         let ext_refs = Arc::new(MemExtRefRepo::default());
@@ -6716,7 +6740,7 @@ mod tests {
         let [task_id] = created_task_ids(&envs)[..] else {
             panic!("one new task expected");
         };
-        assert_eq!(plans.plans.lock().unwrap().len(), 1);
+        assert_eq!(plans.list_all(None).await.unwrap().len(), 1);
         let stored_plan = plans.get(plan_id).await.unwrap().unwrap();
         assert_eq!(stored_plan.title, "Issue 7");
         assert_eq!(stored_plan.status, PlanStatus::Active);
@@ -6797,13 +6821,7 @@ mod tests {
         use daruma_domain::NewPlan;
         let (handler, plans, _runs, _sessions, _ext, tasks) = build_plan_stack().await;
         let (plan_id, project_id) = seed_append_plan(&handler, &["t1"], None).await;
-        plans
-            .plans
-            .lock()
-            .unwrap()
-            .get_mut(&plan_id)
-            .unwrap()
-            .status = PS::Completed;
+        plans.update_status(plan_id, PS::Completed).await.unwrap();
 
         let envs = handler
             .handle(
@@ -6857,23 +6875,13 @@ mod tests {
             plan_id: Some(plan_id),
         };
 
-        plans
-            .plans
-            .lock()
-            .unwrap()
-            .get_mut(&plan_id)
-            .unwrap()
-            .status = PS::Abandoned;
+        plans.update_status(plan_id, PS::Abandoned).await.unwrap();
         let err = handler.handle(append(), Actor::user()).await.unwrap_err();
         assert!(matches!(err, CoreError::Validation(_)), "{err:?}");
         assert!(err.to_string().contains("abandoned"), "{err}");
 
-        {
-            let mut guard = plans.plans.lock().unwrap();
-            let plan = guard.get_mut(&plan_id).unwrap();
-            plan.status = PS::Active;
-            plan.archived_at = Some(time::now());
-        }
+        plans.archive(plan_id, time::now()).await.unwrap();
+        plans.update_status(plan_id, PS::Active).await.unwrap();
         let err = handler.handle(append(), Actor::user()).await.unwrap_err();
         assert!(matches!(err, CoreError::Validation(_)), "{err:?}");
         assert!(err.to_string().contains("archived"), "{err}");
@@ -7077,7 +7085,7 @@ mod tests {
             err.to_string().contains("external_key_project_mismatch"),
             "unexpected error: {err}"
         );
-        assert_eq!(plans.plans.lock().unwrap().len(), 1);
+        assert_eq!(plans.list_all(None).await.unwrap().len(), 1);
         let stored = tasks.list_all().await.unwrap();
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0].project_id, Some(first_project));
@@ -7112,7 +7120,7 @@ mod tests {
                 .contains("duplicate_external_key_in_materialize_plan"),
             "unexpected error: {err}"
         );
-        assert!(plans.plans.lock().unwrap().is_empty());
+        assert!(plans.list_all(None).await.unwrap().is_empty());
         assert!(tasks.list_all().await.unwrap().is_empty());
     }
 

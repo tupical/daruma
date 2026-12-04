@@ -36,6 +36,16 @@ override.
    result (409 `client_command_id_in_flight` if that takes longer than
    ≈5 s). A command that fails does not consume its id. Modules SHOULD
    send one for every user-visible action.
+
+   For `daruma_plan_materialize`, send one `client_command_id` per logical
+   request and reuse it after a lost response. The receipt lasts seven days
+   and is scoped to the tenant, token kind, authenticated principal, logical
+   agent and project. Renewing a hosted OAuth token preserves that scope.
+   A retry returns the complete original batch, IDs and warnings. Reusing
+   the key with a changed command returns 409. Every materialization commits
+   its events and projections in one transaction. A keyed call also writes
+   the receipt in that transaction. With a key, claim separately through
+   the usual fenced claim operation. Unkeyed calls support the optional claim.
 4. **Capability semantics.** A token with `TaskRead` cannot mutate; a
    token with `Admin` is the wildcard. Capabilities never narrow
    silently — removing a capability from an endpoint requires a `/v2`

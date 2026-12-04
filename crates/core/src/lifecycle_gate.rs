@@ -231,7 +231,7 @@ pub trait LifecycleGate: Send + Sync {
 }
 
 /// Outcome of [`crate::CommandHandler::handle_with_warnings`].
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct DispatchOutcome {
     pub events: Vec<EventEnvelope>,
     pub warnings: Vec<MutationWarning>,

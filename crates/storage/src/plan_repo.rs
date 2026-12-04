@@ -528,13 +528,27 @@ impl PlanRepo {
         position: u32,
         depends_on: &[TaskId],
     ) -> Result<()> {
-        let depends_on_json =
-            serde_json::to_string(depends_on).map_err(|e| CoreError::serde(e.to_string()))?;
         let mut tx = self
             .pool
             .begin()
             .await
             .map_err(|e| CoreError::storage(e.to_string()))?;
+        Self::add_task_tx(&mut tx, plan_id, task_id, position, depends_on).await?;
+        tx.commit()
+            .await
+            .map_err(|e| CoreError::storage(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn add_task_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        plan_id: PlanId,
+        task_id: TaskId,
+        position: u32,
+        depends_on: &[TaskId],
+    ) -> Result<()> {
+        let depends_on_json =
+            serde_json::to_string(depends_on).map_err(|e| CoreError::serde(e.to_string()))?;
         sqlx::query(
             "INSERT OR REPLACE INTO plan_tasks (plan_id, task_id, position, depends_on_json) \
              VALUES (?, ?, ?, ?)",
@@ -543,7 +557,7 @@ impl PlanRepo {
         .bind(task_id.to_string())
         .bind(position as i64)
         .bind(depends_on_json)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .map_err(|e| CoreError::storage(e.to_string()))?;
 
@@ -563,13 +577,10 @@ impl PlanRepo {
         .bind(plan_id.to_string())
         .bind(task_id.to_string())
         .bind(task_id.to_string())
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .map_err(|e| CoreError::storage(e.to_string()))?;
 
-        tx.commit()
-            .await
-            .map_err(|e| CoreError::storage(e.to_string()))?;
         Ok(())
     }
 
@@ -778,10 +789,21 @@ impl PlanRepo {
         let occurred_at = envelope.occurred_at;
 
         match &envelope.payload {
-            Event::PlanCreated { plan } => {
-                self.upsert_plan(plan).await?;
+            Event::PlanCreated { .. }
+            | Event::PlanStatusChanged { .. }
+            | Event::PlanTaskAdded { .. }
+            | Event::SourceUpserted { .. }
+            | Event::PlanSourceSet { .. } => {
+                let mut tx = self
+                    .pool
+                    .begin()
+                    .await
+                    .map_err(|e| CoreError::storage(e.to_string()))?;
+                Self::apply_materialize_tx(&mut tx, envelope).await?;
+                tx.commit()
+                    .await
+                    .map_err(|e| CoreError::storage(e.to_string()))?;
             }
-
             Event::PlanUpdated { plan_id, patch } => {
                 if let Some(mut plan) = self.get(*plan_id).await? {
                     let former_parent = plan.parent_plan_id;
@@ -806,16 +828,6 @@ impl PlanRepo {
                 }
             }
 
-            Event::PlanStatusChanged { plan_id, to, .. } => {
-                sqlx::query("UPDATE plans SET status = ?, updated_at = ? WHERE id = ?")
-                    .bind(plan_status_str(*to))
-                    .bind(occurred_at.to_rfc3339())
-                    .bind(plan_id.to_string())
-                    .execute(&self.pool)
-                    .await
-                    .map_err(|e| CoreError::storage(e.to_string()))?;
-            }
-
             Event::PlanGoalChanged { plan_id, to, .. } => {
                 sqlx::query("UPDATE plans SET goal = ?, updated_at = ? WHERE id = ?")
                     .bind(to)
@@ -824,16 +836,6 @@ impl PlanRepo {
                     .execute(&self.pool)
                     .await
                     .map_err(|e| CoreError::storage(e.to_string()))?;
-            }
-
-            Event::PlanTaskAdded {
-                plan_id,
-                task_id,
-                position,
-                depends_on,
-            } => {
-                self.add_task(*plan_id, *task_id, *position, depends_on)
-                    .await?;
             }
 
             Event::PlanTaskRemoved { plan_id, task_id } => {
@@ -881,6 +883,41 @@ impl PlanRepo {
                     .map_err(|e| CoreError::storage(e.to_string()))?;
             }
 
+            _ => {}
+        }
+
+        Ok(())
+    }
+
+    pub async fn apply_materialize_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        envelope: &EventEnvelope,
+    ) -> Result<()> {
+        let occurred_at = envelope.occurred_at;
+        match &envelope.payload {
+            Event::PlanCreated { plan } => {
+                Self::upsert_plan_on(&mut **tx, plan).await?;
+            }
+
+            Event::PlanStatusChanged { plan_id, to, .. } => {
+                sqlx::query("UPDATE plans SET status = ?, updated_at = ? WHERE id = ?")
+                    .bind(plan_status_str(*to))
+                    .bind(occurred_at.to_rfc3339())
+                    .bind(plan_id.to_string())
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(|e| CoreError::storage(e.to_string()))?;
+            }
+
+            Event::PlanTaskAdded {
+                plan_id,
+                task_id,
+                position,
+                depends_on,
+            } => {
+                Self::add_task_tx(tx, *plan_id, *task_id, *position, depends_on).await?;
+            }
+
             // Fill-only: a replayed or repeated upsert never overwrites a
             // set field (the handler already refused conflicting links).
             Event::SourceUpserted { source } => {
@@ -907,7 +944,7 @@ impl PlanRepo {
                 .bind(&source.upstream_ref)
                 .bind(source.created_at.to_rfc3339())
                 .bind(created_by)
-                .execute(&self.pool)
+                .execute(&mut **tx)
                 .await
                 .map_err(|e| CoreError::storage(e.to_string()))?;
             }
@@ -924,20 +961,26 @@ impl PlanRepo {
                 .bind(source_ref)
                 .bind(at.to_rfc3339())
                 .bind(plan_id.to_string())
-                .execute(&self.pool)
+                .execute(&mut **tx)
                 .await
                 .map_err(|e| CoreError::storage(e.to_string()))?;
             }
 
             _ => {}
         }
-
         Ok(())
     }
 
     // ── private helpers ──────────────────────────────────────────────────────
 
     async fn upsert_plan(&self, plan: &Plan) -> Result<()> {
+        Self::upsert_plan_on(&self.pool, plan).await
+    }
+
+    async fn upsert_plan_on<'e>(
+        executor: impl sqlx::SqliteExecutor<'e>,
+        plan: &Plan,
+    ) -> Result<()> {
         let owner_json =
             serde_json::to_string(&plan.owner).map_err(|e| CoreError::serde(e.to_string()))?;
         let sc_json = serde_json::to_string(&plan.success_criteria)
@@ -965,7 +1008,7 @@ impl PlanRepo {
         .bind(archived_at)
         .bind(plan.source_brief.clone())
         .bind(plan.source_ref.clone())
-        .execute(&self.pool)
+        .execute(executor)
         .await
         .map_err(|e| CoreError::storage(e.to_string()))?;
 

@@ -384,7 +384,7 @@ impl EvidenceRepo {
     /// Apply a persisted evidence event to the projection.
     pub async fn apply_event(&self, env: &EventEnvelope) -> Result<()> {
         match &env.payload {
-            Event::EvidenceRecorded { evidence } => self.insert(evidence).await,
+            Event::EvidenceRecorded { evidence } => Self::insert_on(&self.pool, evidence).await,
             Event::EvidenceSuperseded {
                 evidence_id,
                 superseded_by,
@@ -404,7 +404,10 @@ impl EvidenceRepo {
 
     /// Insert is idempotent on `id` (replay-safe). Immutable: an existing row is
     /// left untouched on conflict.
-    async fn insert(&self, ev: &Evidence) -> Result<()> {
+    pub async fn insert_on<'e>(
+        executor: impl sqlx::SqliteExecutor<'e>,
+        ev: &Evidence,
+    ) -> Result<()> {
         let payload =
             serde_json::to_string(&ev.payload).map_err(|e| CoreError::serde(e.to_string()))?;
         sqlx::query(
@@ -436,7 +439,7 @@ impl EvidenceRepo {
         .bind(ev.recorded_at.to_rfc3339())
         .bind(ev.superseded_by.map(|i| i.to_string()))
         .bind(ev.authenticated_actor_id.map(|i| i.to_string()))
-        .execute(&self.pool)
+        .execute(executor)
         .await
         .map_err(|e| CoreError::storage(e.to_string()))?;
         Ok(())

@@ -61,7 +61,8 @@ pub async fn scope_logical_agent<F: std::future::Future>(
     LOGICAL_AGENT.scope(id, future).await
 }
 
-fn current_logical_agent() -> Option<String> {
+/// Authenticated selector of the current request, when supplied.
+pub fn current_logical_agent() -> Option<String> {
     #[cfg(feature = "runtime")]
     {
         LOGICAL_AGENT.try_with(Clone::clone).ok().flatten()
