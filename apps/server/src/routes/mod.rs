@@ -2264,12 +2264,23 @@ async fn list_repo_scopes(
 ) -> Result<impl IntoResponse, ApiError> {
     auth.require(Capability::ProjectRead)
         .map_err(ApiError::from_missing_cap)?;
-    let scopes = state.repo_scopes.list().await.map_err(ApiError::from)?;
+    let scopes = state
+        .repo_scopes
+        .list_with_remotes()
+        .await
+        .map_err(ApiError::from)?;
     let items = scopes
         .into_iter()
-        .filter(|(_, project_id)| project_id.parse().is_ok_and(|id| auth.scope.projects.allows(Some(id))))
-        .map(|(scope_path, project_id)| {
-            json!({ "scope_path": scope_path, "project_id": project_id })
+        .filter(|(_, id, _)| {
+            id.parse()
+                .is_ok_and(|id| auth.scope.projects.allows(Some(id)))
+        })
+        .map(|(scope_path, project_id, remote)| {
+            let mut item = json!({ "scope_path": scope_path, "project_id": project_id });
+            if let Some(key) = remote {
+                item["remote_key"] = json!(key);
+            }
+            item
         })
         .collect::<Vec<_>>();
     Ok(Json(Value::Array(items)))
@@ -2277,6 +2288,7 @@ async fn list_repo_scopes(
 
 #[derive(Deserialize)]
 struct RepoScopeBody {
+    remote_url: Option<String>,
     scope_path: String,
     /// `null` (or empty) removes the binding.
     project_id: Option<String>,
@@ -2293,6 +2305,14 @@ async fn put_repo_scope(
     auth.require(Capability::ProjectWrite)
         .map_err(ApiError::from_missing_cap)?;
     let scope_path = normalized_scope_path(&body.scope_path)?;
+    let key = body
+        .remote_url
+        .as_deref()
+        .map(|raw| {
+            daruma_shared::scope_path::remote_key(raw)
+                .ok_or_else(|| ApiError::from(CoreError::validation("unsupported Git remote URL")))
+        })
+        .transpose()?;
     match body.project_id.as_deref().filter(|p| !p.trim().is_empty()) {
         Some(project_id) => {
             let id = parse_project_id(project_id)?;
@@ -2304,12 +2324,14 @@ async fn put_repo_scope(
                 .ok_or_else(|| ApiError::from(CoreError::not_found(format!("project {id}"))))?;
             state
                 .repo_scopes
-                .set(&scope_path, project_id)
+                .set_remote(&scope_path, project_id, key.as_deref())
                 .await
                 .map_err(ApiError::from)?;
-            Ok(Json(
-                json!({ "scope_path": scope_path, "project_id": project_id }),
-            ))
+            let mut reply = json!({ "scope_path": scope_path, "project_id": project_id });
+            if let Some(key) = key {
+                reply["remote_key"] = json!(key);
+            }
+            Ok(Json(reply))
         }
         None => {
             state

@@ -36,6 +36,15 @@ impl RepoScopeRepo {
             .collect()
     }
 
+    pub async fn list_with_remotes(&self) -> Result<Vec<(String, String, Option<String>)>> {
+        sqlx::query_as(
+            "SELECT scope_path, project_id, remote_key FROM repo_scopes ORDER BY scope_path",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| CoreError::storage(e.to_string()))
+    }
+
     /// The project bound to an exact `scope_path`, if any. Exact match only —
     /// prefix/longest-match resolution lives in the MCP client (`ScopeView`).
     pub async fn get(&self, scope_path: &str) -> Result<Option<String>> {
@@ -53,13 +62,24 @@ impl RepoScopeRepo {
 
     /// Upsert a binding.
     pub async fn set(&self, scope_path: &str, project_id: &str) -> Result<()> {
+        self.set_remote(scope_path, project_id, None).await
+    }
+
+    pub async fn set_remote(
+        &self,
+        scope_path: &str,
+        project_id: &str,
+        key: Option<&str>,
+    ) -> Result<()> {
         sqlx::query(
-            "INSERT OR REPLACE INTO repo_scopes (scope_path, project_id, updated_at) \
-             VALUES (?, ?, ?)",
+            "INSERT INTO repo_scopes (scope_path, project_id, updated_at, remote_key) VALUES (?, ?, ?, ?) \
+             ON CONFLICT(scope_path) DO UPDATE SET project_id=excluded.project_id, updated_at=excluded.updated_at, \
+             remote_key=COALESCE(excluded.remote_key, CASE WHEN repo_scopes.project_id=excluded.project_id THEN repo_scopes.remote_key END)",
         )
         .bind(scope_path)
         .bind(project_id)
         .bind(Utc::now().to_rfc3339())
+        .bind(key)
         .execute(&self.pool)
         .await
         .map_err(|e| CoreError::storage(e.to_string()))?;

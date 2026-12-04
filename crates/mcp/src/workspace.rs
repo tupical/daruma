@@ -70,31 +70,53 @@ pub fn global() -> Option<&'static Workspace> {
 pub struct ScopeView {
     key: Option<String>,
     scopes: Vec<(String, String)>,
+    remotes: Vec<(String, String)>,
 }
 
 impl ScopeView {
     pub fn new(key: Option<String>, scopes: Vec<(String, String)>) -> Self {
-        Self { key, scopes }
+        Self {
+            key,
+            scopes,
+            remotes: Vec::new(),
+        }
     }
 
     /// Fetch the bindings from `GET /v1/repo-scopes`.
     pub async fn fetch(client: &ApiClient) -> anyhow::Result<Self> {
         let resp = client.get_json("/v1/repo-scopes").await?;
-        let scopes = resp
+        let mut view = Self::new(global().map(|w| w.key().to_string()), Vec::new());
+        for item in resp
             .as_array()
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|item| {
-                        let scope = item.get("scope_path")?.as_str()?;
-                        let project_id = item.get("project_id")?.as_str()?;
-                        (!project_id.is_empty())
-                            .then(|| (scope.to_string(), project_id.to_string()))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        Ok(Self::new(global().map(|w| w.key().to_string()), scopes))
+            .ok_or_else(|| anyhow::anyhow!("invalid repo scopes"))?
+        {
+            let path = item["scope_path"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("missing scope_path"))?;
+            let project = item["project_id"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("missing project_id"))?;
+            view.scopes.push((path.to_owned(), project.to_owned()));
+            if let Some(key) = item["remote_key"].as_str() {
+                view.remotes.push((project.to_owned(), key.to_owned()));
+            }
+        }
+        Ok(view)
+    }
+
+    pub fn project_for_remote(&self, remote: &str, path: Option<&str>) -> anyhow::Result<String> {
+        let path_project = path
+            .map(|p| self.project_for_path(p))
+            .transpose()?
+            .flatten();
+        daruma_shared::scope_path::project_for_remote(
+            remote,
+            path_project.as_deref(),
+            self.remotes
+                .iter()
+                .map(|(id, key)| (id.as_str(), key.as_str())),
+        )
+        .map_err(anyhow::Error::msg)
     }
 
     /// Like [`ScopeView::fetch`], but degrades to an empty view when the

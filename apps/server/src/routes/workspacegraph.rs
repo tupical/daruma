@@ -20,6 +20,9 @@ pub struct NodeIdQuery {
 
 #[derive(Deserialize, Default)]
 pub struct ContextQuery {
+    pub view: Option<String>,
+    pub cursor: Option<String>,
+    pub budget: Option<usize>,
     #[serde(flatten)]
     pub node: NodeIdQuery,
     pub limit: Option<u32>,
@@ -144,12 +147,82 @@ pub async fn context(
     let _graph_guard = state.current_workspace_graph()
         .await
         .map_err(ApiError::from)?;
+    if q.view.as_deref() == Some("summary") {
+        let budget = q.budget.unwrap_or(8192);
+        if !(512..=65536).contains(&budget) {
+            return Err(ApiError::from(CoreError::validation(
+                "budget must be 512..65536 bytes",
+            )));
+        }
+        let after: [String; 3] = match q.cursor {
+            None => Default::default(),
+            Some(cursor) => serde_json::from_str(&cursor)
+                .ok()
+                .filter(|key: &[String; 3]| key[0] == node_id || key[1] == node_id)
+                .ok_or_else(|| {
+                    ApiError::from(CoreError::validation("invalid context cursor for root"))
+                })?,
+        };
+        let rows = state
+            .workspace_graph
+            .compact_context(&node_id, &after, limit + 1)
+            .await
+            .map_err(ApiError::from)?;
+        let envelope = |cursor: Option<String>| {
+            serde_json::json!({
+                "items": [], "has_more": cursor.is_some(), "next_cursor": cursor
+            })
+        };
+        let mut page = envelope(None);
+        let mut items = Vec::new();
+        let mut items_bytes = 0;
+        for (idx, item) in rows.iter().take(limit as usize).enumerate() {
+            let owner = &item.node.metadata["owner"];
+            let owner_id = owner
+                .get("id")
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse::<daruma_shared::AgentId>().ok());
+            let row = serde_json::json!({
+                "id":item.node.id, "kind":item.node.kind,"title":item.node.title,
+                "source_id":item.node.source_id, "project_id":item.node.project_id,
+                "status":item.node.metadata["status"], "priority":item.node.metadata["priority"],
+                "owner_ref":owner, "is_foreign":owner_id.zip(auth.actor().principal_id()).map(|(owner, caller)| owner != caller),
+                "provenance":{"from_id":item.edge.from_id,"to_id":item.edge.to_id,"kind":item.edge.kind,
+                              "source_event_seq":item.edge.source_event_seq}
+            });
+            let more = idx + 1 < rows.len();
+            let next = more.then(|| {
+                serde_json::json!([item.edge.from_id, item.edge.to_id, item.edge.kind]).to_string()
+            });
+            let candidate = envelope(next);
+            let added = row.to_string().len() + usize::from(!items.is_empty());
+            if candidate.to_string().len() + items_bytes + added > budget {
+                if items.is_empty() {
+                    return Err(ApiError::from(CoreError::validation(
+                        "first context item exceeds budget",
+                    )));
+                }
+                break;
+            }
+            items_bytes += added;
+            items.push(row);
+            page = candidate;
+        }
+        page["items"] = items.into();
+        return Ok(Json(page).into_response());
+    }
+    if q.view.as_deref().is_some_and(|v| v != "detail") || q.cursor.is_some() || q.budget.is_some()
+    {
+        return Err(ApiError::from(CoreError::validation(
+            "cursor and budget require view=summary",
+        )));
+    }
     let items = state
         .workspace_graph
         .context(&node_id, limit)
         .await
         .map_err(ApiError::from)?;
-    Ok(Json(items))
+    Ok(Json(items).into_response())
 }
 
 pub async fn related(

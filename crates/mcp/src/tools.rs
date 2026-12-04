@@ -2208,7 +2208,25 @@ async fn dispatch_tool(client: &ApiClient, name: &str, arguments: Value) -> anyh
                         .as_str()
                         .ok_or_else(|| anyhow::anyhow!("`project_id` must be a string or null"))?;
                     let scope = view.scope_for_binding(scope_path)?;
-                    workspace::bind(client, &scope, Some(pid)).await?;
+                    if let Some(remote) = args.get("remote_url").filter(|v| !v.is_null()) {
+                        let remote = remote
+                            .as_str()
+                            .ok_or_else(|| anyhow::anyhow!("remote_url must be a string"))?;
+                        let key = daruma_shared::scope_path::remote_key(remote)
+                            .ok_or_else(|| anyhow::anyhow!("unsupported Git remote URL"))?;
+                        let response = client
+                            .put_json(
+                                "/v1/repo-scopes",
+                                json!({"scope_path":scope,"project_id":pid,"remote_url":remote}),
+                            )
+                            .await?;
+                        anyhow::ensure!(
+                            response["remote_key"].as_str() == Some(key.as_str()),
+                            "server did not confirm remote binding"
+                        );
+                    } else {
+                        workspace::bind(client, &scope, Some(pid)).await?;
+                    }
                     Ok(json!({"workspace": view.key(), "scope": scope, "project_id": pid}))
                 }
                 None => anyhow::bail!("`project_id` is required (use null to clear)"),
@@ -2734,6 +2752,27 @@ async fn dispatch_tool(client: &ApiClient, name: &str, arguments: Value) -> anyh
             let mut params: Vec<(&str, String)> = vec![("node_id", urlencode(&node_id))];
             if let Some(limit) = args.get("limit").and_then(|v| v.as_u64()) {
                 params.push(("limit", limit.to_string()));
+            }
+            for key in ["view", "cursor"] {
+                if let Some(value) = args.get(key).filter(|v| !v.is_null()) {
+                    params.push((
+                        key,
+                        urlencode(
+                            value
+                                .as_str()
+                                .ok_or_else(|| anyhow::anyhow!("{key} must be a string"))?,
+                        ),
+                    ));
+                }
+            }
+            if let Some(value) = args.get("budget").filter(|v| !v.is_null()) {
+                params.push((
+                    "budget",
+                    value
+                        .as_u64()
+                        .ok_or_else(|| anyhow::anyhow!("budget must be an integer"))?
+                        .to_string(),
+                ));
             }
             let qs = params
                 .iter()
@@ -4090,6 +4129,7 @@ fn schema_plan_materialize() -> Value {
                 "type":"string",
                 "description":"Repo scope (alias-safe)"
             },
+            "remote_url": {"type":"string"},
             "scope_path": {
                 "type":"string",
                 "description":"Path; nearest configured scope applies."
@@ -4186,6 +4226,7 @@ fn schema_move_project() -> Value {
             "project_id": {"type":"string", "description":"Destination project id."},
             "scope": {"type":"string", "description":"Destination daruma scope (repo folder name)."},
             "project_scope": {"type":"string", "description":"Destination daruma scope, alias-safe form."},
+            "remote_url": {"type":"string"},
             "scope_path": {"type":"string", "description":"Path resolved to the destination daruma scope."}
         },
         "required":["id"]
@@ -4319,6 +4360,7 @@ fn schema_list() -> Value {
                 "type":"string",
                 "description":"Repo scope (alias-safe)"
             },
+            "remote_url": {"type":"string"},
             "scope_path": {
                 "type":"string",
                 "description":"Path; nearest configured scope applies."
@@ -4364,6 +4406,7 @@ fn schema_search() -> Value {
                 "type":"string",
                 "description":"Repo scope name (not `scope`, which filters domains)."
             },
+            "remote_url": {"type":"string"},
             "scope_path": {
                 "type":"string",
                 "description":"Path; nearest configured scope applies."
@@ -4405,6 +4448,7 @@ fn schema_lesson_recall() -> Value {
                 "type":"string",
                 "description":"Repo scope (alias-safe)"
             },
+            "remote_url": {"type":"string"},
             "scope_path": {
                 "type":"string",
                 "description":"Path; nearest configured scope applies."
@@ -4459,6 +4503,7 @@ fn schema_project_use() -> Value {
                 "type": ["string", "null"],
                 "description": "Project id; null clears the selected scope."
             },
+            "remote_url": {"type":"string"},
             "scope_path": {
                 "type": "string",
                 "description": "Workspace/repo path; relative to DARUMA_WORKSPACE or CWD."
@@ -4611,6 +4656,7 @@ fn schema_plan_list() -> Value {
                 "type":"string",
                 "description":"Repo scope (alias-safe)"
             },
+            "remote_url": {"type":"string"},
             "scope_path": {
                 "type":"string",
                 "description":"Path; nearest configured scope applies."
@@ -4734,6 +4780,9 @@ fn schema_workspacegraph_context() -> Value {
         "type":"object",
         "properties": {
             "node_id": {"type":"string","description":"Graph node id (e.g. `task:<uuid>`, `plan:<uuid>`)"},
+            "view": {"type":"string","enum":["detail","summary"]},
+            "cursor": {"type":"string"},
+            "budget": {"type":"integer","minimum":512,"maximum":65536,"default":8192},
             "limit": {"type":"integer","minimum":1,"maximum":100,"default":20}
         },
         "required":["node_id"]
@@ -4769,6 +4818,7 @@ fn schema_workspacegraph_search() -> Value {
                 "type":"string",
                 "description":"Repo scope (alias-safe)"
             },
+            "remote_url": {"type":"string"},
             "scope_path": {
                 "type":"string",
                 "description":"Path; nearest configured scope applies."
@@ -5533,6 +5583,7 @@ fn schema_doc_list() -> Value {
             },
             "scope": {"type":"string", "description":"Repo scope"},
             "project_scope": {"type":"string", "description":"Repo scope (alias-safe)"},
+            "remote_url": {"type":"string"},
             "scope_path": {"type":"string", "description":"Path; nearest configured scope applies."},
             "kind":             {"type":"string","enum":["interview","human_log"]},
             "include_archived": {"type":"boolean","default":false}
@@ -5594,6 +5645,23 @@ async fn resolve_project_filter(
             Value::String(pid) => Ok(ProjectFilter::Project(pid.clone())),
             other => anyhow::bail!("`project_id` must be a string or null, got {other}"),
         };
+    }
+
+    if let Some(remote) = args.get("remote_url").filter(|v| !v.is_null()) {
+        let remote = remote
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("remote_url must be a string"))?;
+        let path = args
+            .get("scope_path")
+            .map(|v| {
+                v.as_str()
+                    .ok_or_else(|| anyhow::anyhow!("scope_path must be a string"))
+            })
+            .transpose()?;
+        let view = workspace::ScopeView::fetch(client).await?;
+        return Ok(ProjectFilter::Project(
+            view.project_for_remote(remote, path)?,
+        ));
     }
 
     // ponytail: one GET /v1/repo-scopes per unscoped call; add a process
@@ -6228,6 +6296,11 @@ const PROTECTED_SUMMARY_FIELDS: &[&str] = &[
     "task_id",
     "plan_id",
     "parent_plan_id",
+    "owner_ref",
+    "is_foreign",
+    "access_via",
+    "provenance",
+    "source_event_seq",
     "error",
     "last_error",
 ];
@@ -7160,6 +7233,10 @@ mod tests {
             "task_id": "tsk_1",
             "plan_id": "pln_9",
             "project_id": "prj_7",
+            "owner_ref": "user_7",
+            "is_foreign": false,
+            "access_via": {"root":"tsk_1","relation":"PlanContains"},
+            "source_event_seq": 92,
             "status": "in_progress",
             "priority": "p0",
             "title": "Ship it",
@@ -7176,6 +7253,13 @@ mod tests {
         assert_eq!(row["status"], "in_progress");
         assert_eq!(row["priority"], "p0");
         assert_eq!(row["title"], "Ship it");
+        assert_eq!(row["owner_ref"], "user_7");
+        assert_eq!(row["is_foreign"], false);
+        assert_eq!(
+            row["access_via"],
+            json!({"root":"tsk_1","relation":"PlanContains"})
+        );
+        assert_eq!(row["source_event_seq"], 92);
         // Prose is compressed away.
         assert!(row.get("description").is_none(), "description is prose");
         assert!(row.get("snippet").is_none(), "snippet is prose");

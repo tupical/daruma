@@ -78,7 +78,7 @@ async fn workspacegraph_status_gets_status_endpoint() {
 async fn workspacegraph_context_gets_context_endpoint() {
     let captured = call_via_mock(
         "daruma_workspacegraph_context",
-        json!({"node_id": "task:tsk_1", "limit": 10}),
+        json!({"node_id": "task:tsk_1", "limit": 10, "view": null, "cursor": null, "budget": null}),
     )
     .await;
     assert_eq!(captured.path, "/v1/workspacegraph/context");

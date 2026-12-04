@@ -337,6 +337,7 @@ impl WorkspaceGraphRepo {
                         task.description.as_deref().unwrap_or(""),
                         &updated_at,
                         json!({
+                            "owner": envelope.actor,
                             "status": task.status.map(|s| s.as_str()),
                             "priority": task.priority.map(|p| p.as_str()),
                             "due_at": task.due_at.map(|t| t.to_rfc3339()),
@@ -859,6 +860,33 @@ impl WorkspaceGraphRepo {
         .await
         .map_err(storage_err)?;
 
+        rows.iter().map(row_to_context_item).collect()
+    }
+
+    /// Compact direct edges in stable primary-key order. Do not load document bodies.
+    pub async fn compact_context(
+        &self,
+        node_id: &str,
+        after: &[String; 3],
+        limit: u32,
+    ) -> Result<Vec<GraphContextItem>> {
+        self.ensure_schema().await?;
+        let rows = sqlx::query(
+            "SELECT e.from_id, e.to_id, e.kind, e.source_event_seq, '{}' AS metadata_json,
+                    n.id, n.kind AS node_kind, n.source_id, n.project_id,
+                    n.title, '' AS text, n.updated_at,
+                    json_object('owner', COALESCE(json_extract(n.metadata_json, '$.owner'),
+                                                  json_extract(n.metadata_json, '$.author')),
+                                'status', json_extract(n.metadata_json, '$.status'),
+                                'priority', json_extract(n.metadata_json, '$.priority')) AS node_metadata_json,
+                    CASE WHEN e.from_id = ? THEN 'out' ELSE 'in' END AS direction
+             FROM workspacegraph_edges e
+             JOIN workspacegraph_nodes n ON n.id = CASE WHEN e.from_id = ? THEN e.to_id ELSE e.from_id END
+             WHERE (e.from_id = ? OR e.to_id = ?) AND (e.from_id,e.to_id,e.kind) > (?,?,?)
+             ORDER BY e.from_id,e.to_id,e.kind LIMIT ?",
+        ).bind(node_id).bind(node_id).bind(node_id).bind(node_id)
+         .bind(&after[0]).bind(&after[1]).bind(&after[2]).bind(limit)
+         .fetch_all(&self.pool).await.map_err(storage_err)?;
         rows.iter().map(row_to_context_item).collect()
     }
 

@@ -140,6 +140,20 @@ async fn context_and_search_after_linking_tasks() {
         "linked task should appear in context: {ctx}"
     );
 
+    let (status, summary) = json_get(
+        app.router.clone(),
+        &token,
+        &format!("/v1/workspacegraph/context?view=summary&node_id={from_node}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let rows = summary["items"].as_array().unwrap();
+    let task = rows.iter().find(|row| row["id"] == graph_task_node(&to_id)).unwrap();
+    assert_eq!(task["owner_ref"]["id"], serde_json::json!(app.admin_agent_id));
+    assert_eq!(task["is_foreign"], false);
+    let project = rows.iter().find(|row| row["kind"] == "Project").unwrap();
+    assert_eq!(project.get("is_foreign"), Some(&Value::Null));
+
     let (status, hits) = json_get(
         app.router.clone(),
         &token,
@@ -154,6 +168,60 @@ async fn context_and_search_after_linking_tasks() {
             .any(|hit| { hit["node"]["id"].as_str() == Some(&graph_task_node(&from_id)) }),
         "search should find the blocker task: {hits}"
     );
+}
+
+#[tokio::test]
+async fn compact_context_keeps_provenance_and_paginates_whole_rows() {
+    let app = test_app().await;
+    let token = &app.admin_token;
+    let project = create_project(&app, token, "Two owners").await;
+    let other = daruma_shared::AgentId::new();
+    for owner in [app.admin_agent_id, other] {
+        let (status, _) = json_post(app.router.clone(), token, "/v1/plans",
+            &serde_json::json!({"plan":{"project_id":project,"title":"Plan","owner":{"kind":"user","id":owner}}}).to_string()).await;
+        assert_eq!(status, StatusCode::CREATED);
+    }
+    sync_graph(&app).await;
+    let root = graph_project_node(&project);
+    let base = format!("/v1/workspacegraph/context?view=summary&node_id={root}&limit=1");
+    let (status, first) = json_get(app.router.clone(), token, &base).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(first["has_more"], true);
+    let next = first["next_cursor"].as_str().unwrap();
+    let mut url = reqwest::Url::parse("http://localhost/").unwrap();
+    url.query_pairs_mut().append_pair("cursor", next);
+    let (status, second) = json_get(
+        app.router.clone(),
+        token,
+        &format!("{base}&{}", url.query().unwrap()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(second["has_more"], false);
+    assert!(second["next_cursor"].is_null());
+    let a = &first["items"][0];
+    let b = &second["items"][0];
+    assert_ne!(a["id"], b["id"]);
+    assert_ne!(a["is_foreign"], b["is_foreign"]);
+    for row in [a, b] {
+        assert_eq!(
+            row["is_foreign"],
+            row["owner_ref"]["id"] == serde_json::json!(other)
+        );
+        assert_eq!(row["provenance"]["from_id"], root);
+        assert!(row["provenance"]["source_event_seq"].is_number());
+    }
+    let budget = first.to_string().len();
+    let (status, limited) = json_get(
+        app.router.clone(),
+        token,
+        &format!("/v1/workspacegraph/context?view=summary&node_id={root}&budget={budget}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(limited, first);
+    let (status, _) = json_get(app.router.clone(), token, &format!("{base}&budget=512")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]

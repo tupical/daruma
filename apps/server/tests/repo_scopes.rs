@@ -347,7 +347,7 @@ async fn server_mode_mcp_resolves_scopes_from_table() {
         &addr,
         &token,
         "daruma_project_use",
-        json!({ "project_id": project_id, "scope_path": "/srv/tenant/repo" }),
+        json!({ "project_id": project_id, "scope_path": "/srv/tenant/repo", "remote_url": null }),
     )
     .await;
     assert_eq!(bound["scope"], "/srv/tenant/repo");
@@ -366,7 +366,7 @@ async fn server_mode_mcp_resolves_scopes_from_table() {
         &addr,
         &token,
         "daruma_list",
-        json!({ "status": "active", "scope_path": "/srv/tenant/repo/crates/api" }),
+        json!({ "status": "active", "scope_path": "/srv/tenant/repo/crates/api", "remote_url": null }),
     )
     .await;
     assert!(
@@ -374,6 +374,45 @@ async fn server_mode_mcp_resolves_scopes_from_table() {
         "scope_path must resolve the project: {listed}"
     );
 
+    let remote = "https://Forge.example/team/repo.git";
+    mcp_call(
+        &addr,
+        &token,
+        "daruma_project_use",
+        json!({"project_id":project_id,"scope_path":"/srv/tenant/repo","remote_url":remote}),
+    )
+    .await;
+    let from_clone = mcp_call(&addr, &token, "daruma_list",
+        json!({"status":"active","scope_path":"/another/clone","remote_url":"git@forge.example:team/repo.git"})).await;
+    assert_eq!(from_clone, listed);
+    for unknown in [
+        "https://forge.example/other/repo",
+        "file:///srv/tenant/repo",
+    ] {
+        mcp_tool_error(
+            &addr,
+            &token,
+            "daruma_list",
+            json!({"scope_path":"/srv/tenant/repo","remote_url":unknown}),
+        )
+        .await;
+    }
+    let other = create_project(&app.router, &token, "Second project").await;
+    mcp_call(
+        &addr,
+        &token,
+        "daruma_project_use",
+        json!({"project_id":other,"scope_path":"/second","remote_url":remote}),
+    )
+    .await;
+    let error = mcp_tool_error(
+        &addr,
+        &token,
+        "daruma_list",
+        json!({"scope_path":"/second","remote_url":remote}),
+    )
+    .await;
+    assert!(error.contains("choose an explicit project_id"), "{error}");
     // A path outside any binding still fails loudly.
     let body: Value = reqwest::Client::new()
         .post(format!("http://{addr}/v1/mcp"))

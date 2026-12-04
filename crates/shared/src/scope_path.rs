@@ -63,6 +63,54 @@ fn is_drive(seg: &str) -> bool {
     matches!(seg.as_bytes(), [d, b':'] if d.is_ascii_alphabetic())
 }
 
+/// Transport-independent key for HTTPS and Git SSH remotes on standard ports.
+/// Reject credentials, local paths and ambiguous spellings before persistence.
+pub fn remote_key(raw: &str) -> Option<String> {
+    let (authority, path) = if let Some(remote) = raw.strip_prefix("https://") {
+        remote.split_once('/')?
+    } else if let Some(remote) = raw.strip_prefix("ssh://git@") {
+        remote.split_once('/')?
+    } else {
+        raw.strip_prefix("git@")?.split_once(':')?
+    };
+    let path = path.trim_end_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    if raw.len() > 2048
+        || authority.split('.').any(|label| {
+            label.is_empty()
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        || path.split('/').any(|s| {
+            matches!(s, "" | "." | "..")
+                || !s
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
+        })
+    {
+        return None;
+    }
+    Some(format!("{}/{}", authority.to_ascii_lowercase(), path))
+}
+
+/// Only ACL-visible, explicitly registered bindings contribute candidates.
+pub fn project_for_remote<'a>(
+    remote: &str,
+    path_project: Option<&str>,
+    bindings: impl Iterator<Item = (&'a str, &'a str)>,
+) -> Result<String, &'static str> {
+    let key = remote_key(remote).ok_or("unsupported Git remote URL")?;
+    let mut matches = bindings.filter(|(_, candidate)| *candidate == key);
+    let (project, _) = matches.next().ok_or("no visible binding for remote")?;
+    if path_project.is_some_and(|id| id != project) || matches.any(|(id, _)| id != project) {
+        return Err("ambiguous repository scope; choose an explicit project_id");
+    }
+    Ok(project.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
