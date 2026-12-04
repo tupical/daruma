@@ -249,14 +249,14 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         tool(
             "daruma_plan_materialize",
             "Materialize plan with tasks",
-            "The ONLY intake path for new tasks: atomically create a plan with its tasks; tasks inherit the plan's project, provenance and git_context. Always pass `plan.source` (nearest source: {ref: URI} for an issue/e-mail/message, or {label} for a chat request) and, in a git repo, `plan.git_context.branch`. Project policy may warn or reject; the error lists the allowed channels. Follow-up tasks for an existing plan: pass `plan.id` (no title); it keeps its project and source. Plans on the same branch/source chain give `plan_choice_required`: same subject → `plan.id`, else `plan.separate`. Raw ideas go through the idea pipeline, not here.",
+            "Only task intake: atomically create a plan and tasks inheriting project, source and git context. Set plan.source ({ref: URI} or {label: chat}) and git_context.branch. To extend a plan pass plan.id without title. On plan_choice_required use plan.id for the same subject, else plan.separate.",
             schema_plan_materialize(),
             Dom::Plans, D, C, Ann::Write,
         ),
         tool(
             "daruma_get",
             "Get task",
-            "Fetch one task by id — only when a recent list/search row (title, status, priority) is not enough. `max_tokens` bounds a large body; `dedup: true` returns a compact `unchanged` marker if this session holds the current version. `comments: true` attaches the full comment list as `comments` (never trimmed by `max_tokens` or replaced by `unchanged`).",
+            "Read task details when a list row is insufficient. max_tokens bounds prose; dedup may return unchanged. comments=true always adds full comments.",
             with_id_alias(schema_get_task(), "id", "task_id"),
             Dom::Tasks, D, C, Ann::Read,
         ),
@@ -543,7 +543,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         tool(
             "daruma_ai_analyze_complexity",
             "AI: analyze plan complexity",
-            "Estimate complexity for every task in a plan in one batch LLM call. Daruma server performs the analysis and upserts `task_complexity_hints` (score 1-10, recommended_subtasks, expansion_hint, reasoning). Yatagarasu decompose/scope are separate draft operations; this tool does not delegate to them.",
+            "Score all plan tasks in one LLM call and upsert complexity hints (1–10, subtasks, expansion, reasoning). Does not decompose the plan.",
             schema_ai_analyze_complexity(),
             Dom::Ai, F, X, Ann::AiWrite,
         ),
@@ -594,7 +594,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         tool(
             "daruma_plan_get",
             "Get plan",
-            "Fetch a plan with progress metrics — the cheap way to summarize one plan (prefer over enumerating plans or tasks). `view=tasks` lists every plan task (done included) with status, priority and blocked-by.",
+            "Summarize one plan. view=tasks includes every task (even done), status, priority and blockers. Use detail for plan fields.",
             with_id_alias(schema_plan_get(), "id", "plan_id"),
             Dom::Plans, D, C, Ann::Read,
         ),
@@ -1683,8 +1683,7 @@ async fn dispatch_tool(client: &ApiClient, name: &str, arguments: Value) -> anyh
         // vanish silently — they name the replacement.
         "daruma_create" | "daruma_capture" | "daruma_capture_batch" => Err(anyhow::anyhow!(
             "plan_only_intake: `{name}` is removed — tasks are materialized by a plan. \
-                 Use `daruma_plan_materialize` with the plan and its tasks; raw ideas belong \
-                 in the upstream intake/sensemaking layers (ADR-0007)."
+                 Use `daruma_plan_materialize` with the plan and its tasks (ADR-0007)."
         )),
         "daruma_plan_materialize" => {
             let plan_args = args
