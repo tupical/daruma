@@ -158,6 +158,36 @@ async fn call(tool: &str, args: Value) -> (Vec<String>, Option<String>) {
 }
 
 #[tokio::test]
+async fn audit_tools_treat_null_optional_fields_as_absent() {
+    let list = "daruma_audit_findings";
+    for id in [Value::Null, json!(""), json!(" ")] {
+        let args = json!({"id": id, "project_id": null});
+        validate(&schema_of(list), &args).unwrap();
+        let (sent, error) = call(list, args).await;
+        assert!(sent.is_empty());
+        let error = error.unwrap();
+        assert!(
+            error.contains("project_id") && error.contains("or id"),
+            "{error}"
+        );
+        let args =
+            json!({"id":id,"project_id":"workspace","category":null,"severity":null,"status":null});
+        validate(&schema_of(list), &args).unwrap();
+        let (sent, error) = call(list, args).await;
+        assert!(error.is_none(), "{error:?}");
+        assert_eq!(sent, ["/v1/audit/findings?scope=workspace "]);
+    }
+
+    let ack = "daruma_audit_finding_ack";
+    let args = json!({"id":AGENT,"status":"resolved","reason":null,"plan_revision":null,"evidence_ids":null});
+    validate(&schema_of(ack), &args).unwrap();
+    let (sent, error) = call(ack, args).await;
+    assert!(error.is_none(), "{error:?}");
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].ends_with(r#" {"status":"resolved"}"#));
+}
+
+#[tokio::test]
 async fn either_id_name_passes_the_published_schema_and_reaches_the_server() {
     for (tool, key, alias, extra) in aliased_tools() {
         let schema = schema_of(tool);

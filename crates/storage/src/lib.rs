@@ -21,6 +21,7 @@ pub mod activity_repo;
 pub mod agent_inbox_repo;
 pub mod artifact_repo;
 pub mod audit_finding_repo;
+pub mod finding_dispute;
 pub mod capability_profile_repo;
 pub mod claim_repo;
 pub mod comment_repo;

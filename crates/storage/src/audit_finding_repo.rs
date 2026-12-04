@@ -39,7 +39,7 @@ pub struct FindingFilter {
 }
 
 pub struct AuditFindingRepo {
-    pool: SqlitePool,
+    pub(super) pool: SqlitePool,
 }
 
 impl AuditFindingRepo {
@@ -58,65 +58,22 @@ impl AuditFindingRepo {
     /// metadata cleared (the problem came back). Returns the row's id either way.
     pub async fn upsert(&self, new: &NewFinding) -> Result<AuditFindingId> {
         let now = time::now();
-        // Look up the existing row on the dedup key (NULLs coalesced to '' to
-        // match migration 0041's unique index).
-        let existing: Option<(String,)> = sqlx::query_as(
-            "SELECT id FROM audit_findings \
-             WHERE COALESCE(project_id, '') = ? AND check_key = ? \
-               AND COALESCE(plan_id, '') = ? AND COALESCE(task_id, '') = ? \
-               AND COALESCE(document_id, '') = ? AND COALESCE(artifact_id, '') = ?",
-        )
-        .bind(entity_key(&new.project_id))
-        .bind(&new.check_key)
-        .bind(entity_key(&new.entity.plan_id))
-        .bind(entity_key(&new.entity.task_id))
-        .bind(entity_key(&new.entity.document_id))
-        .bind(entity_key(&new.entity.artifact_id))
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|e| CoreError::storage(e.to_string()))?;
-
-        if let Some((id_str,)) = existing {
-            // Repeat sighting: refresh mutable fields and bump last_seen. Only a
-            // resolved row re-opens (the problem is back); open / acknowledged /
-            // muted keep the status — and their NULL resolved metadata — so an
-            // operator decision outlives the next check run. The CASE keeps the
-            // read-decide-write in one statement.
-            sqlx::query(
-                "UPDATE audit_findings \
-                 SET category = ?, severity = ?, title = ?, detail = ?, remediation = ?, \
-                     source = ?, last_seen_at = ?, \
-                     status = CASE WHEN status = 'resolved' THEN 'open' ELSE status END, \
-                     resolved_by = CASE WHEN status = 'resolved' THEN NULL ELSE resolved_by END, \
-                     resolved_at = CASE WHEN status = 'resolved' THEN NULL ELSE resolved_at END \
-                 WHERE id = ?",
-            )
-            .bind(&new.category)
-            .bind(new.severity.as_str())
-            .bind(&new.title)
-            .bind(&new.detail)
-            .bind(&new.remediation)
-            .bind(new.source.as_str())
-            .bind(now.to_rfc3339())
-            .bind(&id_str)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| CoreError::storage(e.to_string()))?;
-            return id_str
-                .parse()
-                .map_err(|_| CoreError::storage("bad audit finding id"));
-        }
-
-        // First sighting: open a new finding.
-        let id = AuditFindingId::new();
-        sqlx::query(
+        let id: String = sqlx::query_scalar(
             "INSERT INTO audit_findings \
              (id, project_id, plan_id, task_id, document_id, artifact_id, \
               check_key, category, severity, title, detail, remediation, source, status, \
               first_seen_at, last_seen_at, resolved_by, resolved_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, NULL, NULL)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, NULL, NULL)
+             ON CONFLICT DO UPDATE SET
+                 category=excluded.category, severity=excluded.severity, title=excluded.title,
+                 detail=excluded.detail, remediation=excluded.remediation, source=excluded.source,
+                 last_seen_at=excluded.last_seen_at,
+                 resolved_by=CASE WHEN status='resolved' THEN NULL ELSE resolved_by END,
+                 resolved_at=CASE WHEN status='resolved' THEN NULL ELSE resolved_at END,
+                 status=CASE WHEN status='resolved' THEN 'open' ELSE status END
+             RETURNING id",
         )
-        .bind(id.to_string())
+        .bind(AuditFindingId::new().to_string())
         .bind(new.project_id.map(|i| i.to_string()))
         .bind(new.entity.plan_id.map(|i| i.to_string()))
         .bind(new.entity.task_id.map(|i| i.to_string()))
@@ -131,10 +88,11 @@ impl AuditFindingRepo {
         .bind(new.source.as_str())
         .bind(now.to_rfc3339())
         .bind(now.to_rfc3339())
-        .execute(&self.pool)
+        .fetch_one(&self.pool)
         .await
         .map_err(|e| CoreError::storage(e.to_string()))?;
-        Ok(id)
+        id.parse()
+            .map_err(|_| CoreError::storage("bad audit finding id"))
     }
 
     /// Auto-resolve: after a full check run, flip every not-yet-resolved finding
@@ -187,7 +145,7 @@ impl AuditFindingRepo {
         let sql = format!(
             "UPDATE audit_findings \
              SET status = 'resolved', resolved_by = ?, resolved_at = ? \
-             WHERE project_id IS ? AND check_key = ? AND status != 'resolved' {placeholders}"
+             WHERE plan_revision IS NULL AND project_id IS ? AND check_key = ? AND status != 'resolved' {placeholders}"
         );
         let mut q = sqlx::query(&sql)
             .bind(resolved_by.kind.clone())
@@ -217,7 +175,7 @@ impl AuditFindingRepo {
         let res = if status == FindingStatus::Resolved {
             sqlx::query(
                 "UPDATE audit_findings SET status = ?, resolved_by = ?, resolved_at = ? \
-                 WHERE id = ?",
+                 WHERE id = ? AND plan_revision IS NULL",
             )
             .bind(status.as_str())
             .bind(actor.kind.clone())
@@ -228,7 +186,7 @@ impl AuditFindingRepo {
         } else {
             sqlx::query(
                 "UPDATE audit_findings SET status = ?, resolved_by = NULL, resolved_at = NULL \
-                 WHERE id = ?",
+                 WHERE id = ? AND plan_revision IS NULL",
             )
             .bind(status.as_str())
             .bind(id.to_string())
@@ -293,17 +251,11 @@ impl AuditFindingRepo {
     }
 }
 
-/// Coalesce an optional id into the dedup-key string ('' for `None`), matching
-/// migration 0041's `COALESCE(col, '')` unique index.
-fn entity_key<T: std::fmt::Display>(id: &Option<T>) -> String {
-    id.as_ref().map(|i| i.to_string()).unwrap_or_default()
-}
-
 fn select_sql(tail: &str) -> String {
     format!(
         "SELECT id, project_id, plan_id, task_id, document_id, artifact_id, \
          check_key, category, severity, title, detail, remediation, source, status, \
-         first_seen_at, last_seen_at, resolved_by, resolved_at \
+         first_seen_at, last_seen_at, resolved_by, resolved_at, plan_revision, lens_key \
          FROM audit_findings {tail}"
     )
 }
@@ -317,6 +269,8 @@ fn row_to_finding(row: &sqlx::sqlite::SqliteRow) -> Result<AuditFinding> {
 
     Ok(AuditFinding {
         id: parse_id(row, "id")?,
+        plan_revision: row.try_get("plan_revision").map_err(map_err)?,
+        lens_key: row.try_get("lens_key").map_err(map_err)?,
         project_id: parse_opt_id(row, "project_id")?,
         entity: FindingEntity {
             plan_id: parse_opt_id(row, "plan_id")?,

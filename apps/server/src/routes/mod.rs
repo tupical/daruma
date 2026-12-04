@@ -3454,7 +3454,11 @@ async fn list_audit_findings(
         category: q.category,
         status: q.status.as_deref().map(parse_finding_status).transpose()?,
     };
-    let findings = match (q.project_id.as_deref(), q.scope.as_deref()) {
+    require_project_scope(
+        &auth,
+        q.project_id.as_deref().map(parse_project_id).transpose()?,
+    )?;
+    let mut findings = match (q.project_id.as_deref(), q.scope.as_deref()) {
         (Some(project_id), None) => {
             state
                 .audit_findings
@@ -3469,6 +3473,9 @@ async fn list_audit_findings(
         }
     }
     .map_err(ApiError::from)?;
+    if !matches!(auth.scope.projects, ProjectFilter::All) {
+        findings.retain(|f| f.plan_revision.is_some());
+    }
     Ok(Json(json!({ "findings": findings })))
 }
 
@@ -3487,7 +3494,21 @@ async fn get_audit_finding(
         .await
         .map_err(ApiError::from)?
         .ok_or_else(|| ApiError::from(CoreError::not_found(format!("finding {id}"))))?;
-    Ok(Json(json!({ "finding": finding })))
+    if finding.plan_revision.is_none() && !matches!(auth.scope.projects, ProjectFilter::All) {
+        return Err(ApiError::from(CoreError::forbidden(
+            "legacy findings require workspace-wide access",
+        )));
+    }
+    require_project_scope(&auth, finding.project_id)?;
+    let mut result = json!({"finding": finding});
+    if finding.plan_revision.is_some() {
+        result["history"] = json!(state
+            .audit_findings
+            .dispute_history(id)
+            .await
+            .map_err(ApiError::from)?);
+    }
+    Ok(Json(result))
 }
 
 /// Wire shape for a recorded finding. Ids are accepted as strings and parsed
@@ -3495,7 +3516,10 @@ async fn get_audit_finding(
 /// natural prefixed ids every other endpoint returns — the typed `NewFinding`
 /// fields are `#[serde(transparent)]` over bare UUIDs and would reject those.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct FindingInput {
+    plan_revision: Option<String>,
+    lens_key: Option<String>,
     project_id: String,
     #[serde(default)]
     plan_id: Option<String>,
@@ -3518,6 +3542,7 @@ struct FindingInput {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RecordFindingBody {
     finding: FindingInput,
 }
@@ -3572,18 +3597,37 @@ async fn record_audit_finding(
         remediation: f.remediation,
         source,
     };
-    let id = state
-        .audit_findings
-        .upsert(&new)
-        .await
-        .map_err(ApiError::from)?;
+    require_project_scope(&auth, new.project_id)?;
+    let id = match (f.plan_revision, f.lens_key) {
+        (None, None) => state.audit_findings.upsert(&new).await,
+        (Some(revision), Some(lens)) => {
+            state
+                .audit_findings
+                .raise_critique(
+                    &new,
+                    &revision,
+                    &lens,
+                    &daruma_domain::ActorRef::from_actor(&auth.actor()),
+                    auth.principal_id.unwrap_or(auth.agent_id),
+                )
+                .await
+        }
+        _ => Err(CoreError::validation(
+            "plan_revision and lens_key required together",
+        )),
+    }
+    .map_err(ApiError::from)?;
     let finding = state.audit_findings.get(id).await.map_err(ApiError::from)?;
     Ok(Json(json!({ "finding": finding })))
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SetFindingStatusBody {
     status: String,
+    plan_revision: Option<String>,
+    reason: Option<String>,
+    evidence_ids: Option<Vec<String>>,
 }
 
 /// `POST /v1/audit/findings/{id}/status` — operator action: acknowledge / mute /
@@ -3599,6 +3643,47 @@ async fn set_audit_finding_status(
     let id = parse_id(id_str, "finding id")?;
     let status = parse_finding_status(&body.status)?;
     let actor = daruma_domain::ActorRef::from_actor(&actor_from(&auth, None));
+    let finding = state
+        .audit_findings
+        .get(id)
+        .await
+        .map_err(ApiError::from)?
+        .ok_or_else(|| ApiError::from(CoreError::not_found("finding")))?;
+    if finding.plan_revision.is_none() && !matches!(auth.scope.projects, ProjectFilter::All) {
+        return Err(ApiError::from(CoreError::forbidden(
+            "legacy findings require workspace-wide access",
+        )));
+    }
+    require_project_scope(&auth, finding.project_id)?;
+    let evidence_ids = body.evidence_ids.unwrap_or_default();
+    if finding.plan_revision.is_some() {
+        let revision = body
+            .plan_revision
+            .ok_or_else(|| ApiError::from(CoreError::validation("plan_revision required")))?;
+        let ids = evidence_ids
+            .iter()
+            .map(|raw| parse_id(raw, "evidence id"))
+            .collect::<Result<Vec<_>, _>>()?;
+        state
+            .audit_findings
+            .dispute(
+                id,
+                &revision,
+                status,
+                body.reason.as_deref().unwrap_or(""),
+                &ids,
+                &actor,
+                auth.principal_id.unwrap_or(auth.agent_id),
+            )
+            .await
+            .map_err(ApiError::from)?;
+        return Ok(Json(json!({"success":true})));
+    }
+    if body.plan_revision.is_some() || body.reason.is_some() || !evidence_ids.is_empty() {
+        return Err(ApiError::from(CoreError::validation(
+            "expected revision-bound critique finding",
+        )));
+    }
     let updated = state
         .audit_findings
         .set_status(id, status, &actor, daruma_shared::time::now())
@@ -6193,13 +6278,16 @@ async fn get_plan(
     auth.require(Capability::PlanRead)
         .map_err(ApiError::from_missing_cap)?;
     let plan_id = parse_plan_ref(&id_str)?;
-    let plan = state
-        .plans
-        .get(plan_id)
+    let mut tx = state.plans.begin_read().await.map_err(ApiError::from)?;
+    let plan = daruma_storage::PlanRepo::get_on(&mut *tx, plan_id)
         .await
         .map_err(ApiError::from)?
         .ok_or_else(|| ApiError::from(CoreError::not_found(format!("plan {id_str}"))))?;
     require_project_scope(&auth, Some(plan.project_id))?;
+    let plan_revision = daruma_storage::finding_dispute::plan_revision(&mut tx, plan_id)
+        .await
+        .map_err(ApiError::from)?;
+    drop(tx);
     let progress = state
         .plans
         .get_progress(plan_id)
@@ -6213,6 +6301,7 @@ async fn get_plan(
         .unwrap_or(plan.updated_at);
     let mut body = serde_json::json!({
         "plan": plan,
+        "plan_revision": plan_revision,
         "progress": progress,
         "slug": plan_url_slug(&plan),
         "latest_activity_at": latest_activity_at,

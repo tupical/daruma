@@ -117,7 +117,7 @@ async fn finding_upsert_is_idempotent_and_filterable() {
         app.router.clone(),
         &token,
         &format!("/v1/audit/findings/{id1}/status"),
-        r#"{"status":"acknowledged"}"#,
+        r#"{"status":"acknowledged","reason":null,"plan_revision":null,"evidence_ids":null}"#,
     )
     .await;
     assert_eq!(s, StatusCode::OK, "ack: {ack}");
@@ -378,4 +378,265 @@ async fn stuck_tasks_heuristic_flags_aged_status() {
     assert_eq!(s, StatusCode::OK, "stuck: {stuck}");
     assert_eq!(stuck["stuck"].as_array().unwrap().len(), 1, "{stuck}");
     assert_eq!(stuck["stuck"][0]["task_id"], json!(task_id));
+}
+
+#[tokio::test]
+async fn critique_dispute_requires_scoped_evidence_and_an_independent_decision() {
+    use daruma_auth::{Capabilities, Capability, ProjectFilter};
+    use daruma_shared::{ArtifactId, EvidenceId, PlanId, ProjectId};
+
+    let app = TestAppBuilder::default().build().await;
+    let token = &app.admin_token;
+    let project: ProjectId = create_project(&app.router, token).await.parse().unwrap();
+    let plan = PlanId::new();
+    let now = daruma_shared::time::now().to_rfc3339();
+    sqlx::query(
+        "INSERT INTO plans(id,project_id,title,status,owner_json,created_at,updated_at)
+        VALUES(?,?,'Critique','active','{\"kind\":\"user\"}',?,?)",
+    )
+    .bind(plan.to_string())
+    .bind(project.to_string())
+    .bind(&now)
+    .bind(&now)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    let task = daruma_shared::TaskId::new();
+    let outside = daruma_shared::TaskId::new();
+    let foreign = daruma_shared::TaskId::new();
+    let foreign_project: ProjectId = create_project(&app.router, token).await.parse().unwrap();
+    for (id, owner) in [
+        (task, project),
+        (outside, project),
+        (foreign, foreign_project),
+    ] {
+        sqlx::query(
+            "INSERT INTO tasks(id,project_id,title,created_at,updated_at) VALUES(?,?,'T',?,?)",
+        )
+        .bind(id.to_string())
+        .bind(owner.to_string())
+        .bind(&now)
+        .bind(&now)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+        if id != outside {
+            sqlx::query("INSERT INTO plan_tasks(plan_id,task_id,position) VALUES(?,?,0)")
+                .bind(plan.to_string())
+                .bind(id.to_string())
+                .execute(&app.pool)
+                .await
+                .unwrap();
+        }
+    }
+    let (s, detail) = json_get(app.router.clone(), token, &format!("/v1/plans/{plan}")).await;
+    assert_eq!(s, StatusCode::OK, "{detail}");
+    let rev = detail["plan_revision"].as_str().unwrap();
+    let mut finding = json!({"finding":{"project_id":project,"plan_id":plan,"plan_revision":rev,
+        "lens_key":"delivery","check_key":"missing-test","category":"critique","severity":"warn","title":"Missing test"}});
+    let uri = "/v1/audit/findings";
+    finding["finding"]["artifact_id"] = json!(ArtifactId::new());
+    assert_eq!(
+        json_post(app.router.clone(), token, uri, &finding.to_string())
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    finding["finding"]
+        .as_object_mut()
+        .unwrap()
+        .remove("artifact_id");
+    finding["finding"]["plan_revision"] = json!("  ");
+    assert_eq!(
+        json_post(app.router.clone(), token, uri, &finding.to_string())
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    finding["finding"]["plan_revision"] = json!(rev);
+    let artifact = ArtifactId::new();
+    sqlx::query("INSERT INTO artifacts(id,uri,task_id,project_id,created_at,updated_at) VALUES(?,'file:test',?,?,?,?)")
+        .bind(artifact.to_string()).bind(outside.to_string()).bind(project.to_string())
+        .bind(&now).bind(&now).execute(&app.pool).await.unwrap();
+    finding["finding"]["artifact_id"] = json!(artifact);
+    for id in [outside, foreign, task] {
+        sqlx::query("UPDATE artifacts SET task_id=? WHERE id=?")
+            .bind(id.to_string())
+            .bind(artifact.to_string())
+            .execute(&app.pool)
+            .await
+            .unwrap();
+        if id != task {
+            assert_eq!(
+                json_post(app.router.clone(), token, uri, &finding.to_string())
+                    .await
+                    .0,
+                StatusCode::BAD_REQUEST
+            );
+        }
+    }
+    let body = finding.to_string();
+    let (a, b) = tokio::join!(
+        json_post(app.router.clone(), token, uri, &body),
+        json_post(app.router.clone(), token, uri, &body)
+    );
+    assert_eq!(a.0, StatusCode::OK, "{}", a.1);
+    assert_eq!(b.0, StatusCode::OK, "{}", b.1);
+    assert_eq!(a.1["finding"]["id"], b.1["finding"]["id"]);
+    let get = format!("{uri}/{}", a.1["finding"]["id"].as_str().unwrap());
+    let post = format!("{get}/status");
+    let eid = EvidenceId::new();
+    let mut response = json!({"status":"acknowledged","reason":"Test run attached","plan_revision":rev,"evidence_ids":[eid]});
+    assert_eq!(
+        json_post(app.router.clone(), token, &post, &response.to_string())
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    sqlx::query(
+        "INSERT INTO evidence(id,kind,scope_kind,scope_id,actor_kind,payload,recorded_at,artifact_id)
+        VALUES(?,'artifact_created','task',?,'agent','{\"trust_level\":\"server_verified\"}',?,?)",
+    )
+    .bind(eid.to_string())
+    .bind(task.to_string())
+    .bind(&now)
+    .bind(artifact.to_string())
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    for id in [outside, foreign, task] {
+        sqlx::query("UPDATE evidence SET scope_id=? WHERE id=?")
+            .bind(id.to_string())
+            .bind(eid.to_string())
+            .execute(&app.pool)
+            .await
+            .unwrap();
+        if id != task {
+            assert_eq!(
+                json_post(app.router.clone(), token, &post, &response.to_string())
+                    .await
+                    .0,
+                StatusCode::BAD_REQUEST
+            );
+        }
+    }
+    response["actor"] = json!("reviewer");
+    assert!(
+        json_post(app.router.clone(), token, &post, &response.to_string())
+            .await
+            .0
+            .is_client_error()
+    );
+    response.as_object_mut().unwrap().remove("actor");
+    for _ in 0..2 {
+        let (s, r) = json_post(app.router.clone(), token, &post, &response.to_string()).await;
+        assert_eq!(s, StatusCode::OK, "{r}");
+    }
+    let decision=json!({"status":"muted","reason":"Reviewed test scope","plan_revision":rev,"evidence_ids":[eid]}).to_string();
+    assert_eq!(
+        json_post(app.router.clone(), token, &post, &decision)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    let store = app.auth_store();
+    let (readonly, _) = common::mint_pat(
+        &store,
+        Capabilities::from([Capability::ProjectRead]),
+        ProjectFilter::All,
+    )
+    .await;
+    assert_eq!(
+        json_post(app.router.clone(), &readonly, &post, &decision)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    let (foreign, _) = common::mint_pat(
+        &store,
+        Capabilities::from([Capability::ProjectRead, Capability::ProjectWrite]),
+        ProjectFilter::Only {
+            projects: vec![ProjectId::new()],
+        },
+    )
+    .await;
+    assert_eq!(
+        json_get(app.router.clone(), &foreign, &get).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        json_post(app.router.clone(), &foreign, &post, &decision)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    let (reviewer, reviewer_id) = common::mint_pat(
+        &store,
+        Capabilities::from([Capability::ProjectWrite]),
+        ProjectFilter::Only {
+            projects: vec![project],
+        },
+    )
+    .await;
+    let (s, r) = json_post(app.router.clone(), &reviewer, &post, &decision).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(
+        json_post(app.router.clone(), token, uri, &body).await.1["finding"]["status"],
+        "muted"
+    );
+    let addr = common::spawn_server(&app).await;
+    let client = daruma_mcp::ApiClient::new(format!("http://{addr}"), token.to_string());
+    let r = daruma_mcp::tools::call_tool(
+        &client,
+        "daruma_audit_findings",
+        json!({"id":a.1["finding"]["id"],"project_id":project}),
+    )
+    .await
+    .unwrap();
+    let client = daruma_mcp::ApiClient::new(format!("http://{addr}"), reviewer.clone());
+    let mut replay: Value = serde_json::from_str(&decision).unwrap();
+    replay["id"] = a.1["finding"]["id"].clone();
+    let receipt = daruma_mcp::tools::call_tool(&client, "daruma_audit_finding_ack", replay)
+        .await
+        .unwrap();
+    assert_eq!(receipt["success"], true);
+    let client = daruma_mcp::ApiClient::new(format!("http://{addr}"), token.to_string());
+    for level in ["self_reported", "locally_attested", "server_verified"] {
+        if level != "self_reported" {
+            sqlx::query("UPDATE evidence SET trust_level=? WHERE id=?")
+                .bind(level)
+                .bind(eid.to_string())
+                .execute(&app.pool)
+                .await
+                .unwrap();
+        }
+        let listed =
+            daruma_mcp::tools::call_tool(&client, "daruma_evidence_list", json!({"task_id":task}))
+                .await
+                .unwrap();
+        assert_eq!(listed["evidence"][0]["trust_level"], level);
+    }
+    let log = r["history"].as_array().unwrap();
+    assert_eq!(log.len(), 3);
+    assert_eq!(log[1]["evidence"][0]["trust_level"], "self_reported");
+    assert_eq!(log[2]["actor"]["id"], json!(reviewer_id));
+    assert!(sqlx::query("DELETE FROM finding_dispute_history")
+        .execute(&app.pool)
+        .await
+        .is_err());
+    sqlx::query("UPDATE plans SET goal='new goal' WHERE id=?")
+        .bind(plan.to_string())
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        json_post(app.router.clone(), token, uri, &body).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        json_post(app.router.clone(), &reviewer, &post, &decision)
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
 }

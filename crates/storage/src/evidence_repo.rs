@@ -468,7 +468,7 @@ fn select_sql(tail: &str) -> String {
         "SELECT id, kind, scope_kind, scope_id, target, doc_version, \
          actor_kind, actor_id, actor_name, reason, payload, \
          project_id, plan_id, task_id, run_id, artifact_id, rule_id, \
-         recorded_at, superseded_by, authenticated_actor_id \
+         recorded_at, superseded_by, authenticated_actor_id, trust_level \
          FROM evidence {tail}"
     )
 }
@@ -490,6 +490,7 @@ fn row_to_evidence(row: &sqlx::sqlite::SqliteRow) -> Result<Evidence> {
         serde_json::from_str(&payload_json).map_err(|e| CoreError::serde(e.to_string()))?;
 
     Ok(Evidence {
+        trust_level: row.try_get("trust_level").map_err(map_row_err)?,
         id: id_str
             .parse()
             .map_err(|_| CoreError::storage("bad evidence id"))?,

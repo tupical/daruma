@@ -506,7 +506,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         tool(
             "daruma_audit_findings",
             "List audit findings",
-            "List audit findings for a project (problems a server-side check raised: stale docs, stuck tasks, missing owners, …). Filter by `severity` (error|warn|info), `category`, or `status` (open|acknowledged|muted|resolved). Newest activity first.",
+            "List by project_id, newest first. Use id to read a finding and its dispute history.",
             schema_audit_findings(),
             // Default, not full: without it the only way to see findings is
             // REST, which agents don't know about. Read-only; ack below is a
@@ -516,7 +516,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         tool(
             "daruma_audit_finding_ack",
             "Acknowledge/mute/resolve a finding",
-            "Set the status of an audit finding (operator action): `open`, `acknowledged`, `muted`, or `resolved`. Use `acknowledged` to mark it seen, `muted` to silence it, `resolved` to close it.",
+            "Set status. Critique requires plan_revision, reason and evidence_ids: acknowledged records a response; an independent actor decides muted or resolved.",
             schema_audit_finding_ack(),
             Dom::Coordination, D, E, Ann::WriteIdem,
         ),
@@ -3203,7 +3203,31 @@ async fn dispatch_tool(client: &ApiClient, name: &str, arguments: Value) -> anyh
         }
         // ── Audit primitives ─────────────────────────────────────────────
         "daruma_audit_findings" => {
-            let project_id = required_string(&args, "project_id")?;
+            if let Some(raw) = args
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.trim().is_empty())
+            {
+                let id = raw.parse::<daruma_shared::AuditFindingId>()?;
+                let found = client.get_json(&format!("/v1/audit/findings/{id}")).await?;
+                if let Some(project) = args.get("project_id").and_then(Value::as_str) {
+                    let expected = if project == "workspace" {
+                        Value::Null
+                    } else {
+                        json!(project.parse::<daruma_shared::ProjectId>()?)
+                    };
+                    anyhow::ensure!(
+                        found["finding"]["project_id"] == expected,
+                        "finding outside requested project"
+                    );
+                }
+                return Ok(found);
+            }
+            let project_id = args
+                .get("project_id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.trim().is_empty())
+                .ok_or_else(|| anyhow::anyhow!("either project_id or id is required"))?;
             let mut qs = vec![if project_id == "workspace" {
                 "scope=workspace".to_string()
             } else {
@@ -3219,13 +3243,16 @@ async fn dispatch_tool(client: &ApiClient, name: &str, arguments: Value) -> anyh
                 .await
         }
         "daruma_audit_finding_ack" => {
-            let id = required_string(&args, "id")?;
+            let id = required_string(&args, "id")?.parse::<daruma_shared::AuditFindingId>()?;
             let status = required_string(&args, "status")?;
+            let mut body = json!({"status":status});
+            for key in ["reason", "plan_revision", "evidence_ids"] {
+                if let Some(value) = args.get(key).filter(|v| !v.is_null()) {
+                    body[key] = value.clone();
+                }
+            }
             client
-                .post_json(
-                    &format!("/v1/audit/findings/{id}/status"),
-                    json!({ "status": status }),
-                )
+                .post_json(&format!("/v1/audit/findings/{id}/status"), body)
                 .await
         }
         "daruma_audit_stuck_tasks" => {
@@ -4057,12 +4084,12 @@ fn schema_audit_findings() -> Value {
     json!({
         "type":"object",
         "properties": {
-            "project_id": {"type":"string","description":"Project to list findings for, or `workspace` for workspace-scope findings."},
-            "severity": {"type":"string","enum":["error","warn","info"],"description":"Filter by severity."},
-            "category": {"type":"string","description":"Filter by category bucket."},
-            "status": {"type":"string","enum":["open","acknowledged","muted","resolved"],"description":"Filter by status."}
-        },
-        "required": ["project_id"]
+            "id":{"type":["string","null"]},
+            "project_id": {"type":["string","null"],"description":"Project to list findings for, or `workspace` for workspace-scope findings."},
+            "severity": {"type":["string","null"],"enum":["error","warn","info",null]},
+            "category": {"type":["string","null"],"description":"Filter by category bucket."},
+            "status": {"type":["string","null"],"enum":["open","acknowledged","muted","resolved",null]}
+        }
     })
 }
 
@@ -4070,8 +4097,11 @@ fn schema_audit_finding_ack() -> Value {
     json!({
         "type":"object",
         "properties": {
-            "id": {"type":"string","description":"Finding id."},
-            "status": {"type":"string","enum":["open","acknowledged","muted","resolved"],"description":"New status."}
+            "reason":{"type":["string","null"],"description":"Critique response or decision basis."},
+            "plan_revision":{"type":["string","null"]},
+            "evidence_ids":{"type":["array","null"],"items":{"type":"string"}},
+            "id": {"type":"string"},
+            "status": {"type":"string","enum":["open","acknowledged","muted","resolved"]}
         },
         "required": ["id","status"]
     })

@@ -39,6 +39,16 @@ async fn check(state: &AppState, auth: &AuthContext, req: Request) -> Result<Req
         // Each collection handler filters before pagination. MCP re-enters REST.
         ["mcp"] => return Ok(req),
         ["tasks" | "projects" | "plans" | "search" | "repo-scopes"] if read => return Ok(req),
+        // These handlers resolve the stored project before reading or writing.
+        ["audit", "findings"] | ["audit", "findings", _] if read => return Ok(req),
+        ["audit", "findings", _, "status"] if req.method() == Method::POST => return Ok(req),
+        ["audit", "findings"] if req.method() == Method::POST => {
+            let (req, b) = read_body::<RecordFindingBody>(req).await?;
+            if b.finding.plan_revision.is_none() {
+                return Err(denied());
+            }
+            return Ok(req);
+        }
         ["tasks", id] if read => task(state, auth, parse_id(id.to_string(), "task")?).await?,
         ["tasks", id, "comments" | "can_start" | "plans"] if read => {
             task(state, auth, parse_id(id.to_string(), "task")?).await?;

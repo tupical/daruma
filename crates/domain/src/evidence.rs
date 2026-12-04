@@ -132,10 +132,16 @@ impl EvidenceKind {
     }
 }
 
+fn self_reported() -> String {
+    "self_reported".into()
+}
+
 /// A recorded piece of evidence (immutable once persisted).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Evidence {
     pub id: EvidenceId,
+    #[serde(default = "self_reported")]
+    pub trust_level: String,
     pub kind: EvidenceKind,
     /// Where the evidence applies (mirrors [`RuleScope`]). The gate walks the
     /// scope chain and treats evidence at any enclosing scope as satisfying.
@@ -252,6 +258,7 @@ impl NewEvidence {
     pub fn into_evidence(self, actor: ActorRef, now: Timestamp) -> Evidence {
         Evidence {
             id: self.id.unwrap_or_default(),
+            trust_level: self_reported(),
             kind: self.kind,
             scope: self.scope,
             target: self.target,
@@ -291,6 +298,27 @@ mod tests {
             assert_eq!(EvidenceKind::parse_str(k.as_str()), Some(k));
         }
         assert_eq!(EvidenceKind::parse_str("nope"), None);
+    }
+
+    #[test]
+    fn trust_level_defaults_for_client_input_and_legacy_records() {
+        let input: NewEvidence = serde_json::from_value(serde_json::json!({
+            "kind": "completion_note", "scope": RuleScope::Tenant, "trust_level": "server_verified"
+        }))
+        .unwrap();
+        let record = input.into_evidence(
+            ActorRef::from_actor(&crate::Actor::user()),
+            daruma_shared::time::now(),
+        );
+        assert_eq!(record.trust_level, "self_reported");
+        let mut legacy = serde_json::to_value(record).unwrap();
+        legacy.as_object_mut().unwrap().remove("trust_level");
+        assert_eq!(
+            serde_json::from_value::<Evidence>(legacy)
+                .unwrap()
+                .trust_level,
+            "self_reported"
+        );
     }
 
     #[test]

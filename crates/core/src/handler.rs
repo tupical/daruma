@@ -834,6 +834,7 @@ impl CommandHandler {
             require_evidence(&self.evidence)?;
             derived.push(Event::EvidenceRecorded {
                 evidence: daruma_domain::Evidence {
+                    trust_level: "self_reported".into(),
                     id: daruma_shared::EvidenceId::new(),
                     kind,
                     scope: RuleScope::Task { id },

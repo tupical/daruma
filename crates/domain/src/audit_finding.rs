@@ -132,6 +132,10 @@ pub struct FindingEntity {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditFinding {
     pub id: AuditFindingId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lens_key: Option<String>,
     /// `None` = workspace-scope finding (a signal not attributable to one
     /// project, e.g. MCP telemetry without verified routing).
     pub project_id: Option<ProjectId>,
@@ -229,6 +233,8 @@ mod tests {
     fn finding_entity_flattens_onto_finding() {
         let f = AuditFinding {
             id: AuditFindingId::new(),
+            plan_revision: None,
+            lens_key: None,
             project_id: Some(ProjectId::new()),
             entity: FindingEntity {
                 task_id: Some(TaskId::new()),
