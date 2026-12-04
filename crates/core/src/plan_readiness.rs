@@ -37,23 +37,35 @@ pub fn plan_ready_to_close(
 
 pub async fn plan_graph(
     plans: &PlanRepo,
-    tasks: &TaskRepo,
-    relations: &RelationRepo,
+    _tasks: &TaskRepo,
+    _relations: &RelationRepo,
     plan_id: PlanId,
 ) -> Result<PlanGraph> {
-    ensure_plan_exists(plans, plan_id).await?;
-    let plan_tasks = plans.list_tasks_ordered(plan_id).await?;
+    let mut tx = plans.begin_read().await?;
+    let plan = PlanRepo::get_on(&mut *tx, plan_id)
+        .await?
+        .ok_or_else(|| CoreError::not_found(format!("plan {plan_id}")))?;
+    let plan_tasks = PlanRepo::list_tasks_ordered_on(&mut *tx, plan_id).await?;
     let task_ids = plan_tasks.iter().map(|pt| pt.task_id).collect::<Vec<_>>();
     let plan_task_ids = plan_tasks
         .iter()
         .map(|pt| pt.task_id)
         .collect::<HashSet<_>>();
-    let task_map = load_tasks(tasks, task_ids.iter().copied()).await?;
+    let task_map: HashMap<_, _> = TaskRepo::get_many_on(&mut *tx, &task_ids)
+        .await?
+        .into_iter()
+        .map(|task| (task.id, task))
+        .collect();
+    let relations = RelationRepo::list_by_task_ids_on(&mut *tx, &task_ids).await?;
+    tx.commit()
+        .await
+        .map_err(|e| CoreError::storage(e.to_string()))?;
 
     let nodes = plan_tasks
         .iter()
         .filter_map(|pt| {
             task_map.get(&pt.task_id).map(|task| PlanGraphNode {
+                project_id: task.project_id.filter(|p| *p == plan.project_id),
                 task_id: pt.task_id,
                 position: pt.position,
                 depends_on: pt.depends_on.clone(),
@@ -77,7 +89,7 @@ pub async fn plan_graph(
         }
     }
 
-    for rel in relations.list_by_task_ids(&task_ids).await? {
+    for rel in relations {
         if rel.kind == RelationKind::Blocks
             && plan_task_ids.contains(&rel.from)
             && plan_task_ids.contains(&rel.to)

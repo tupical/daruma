@@ -1271,6 +1271,7 @@ fn is_mutation_tool(name: &str) -> bool {
 fn is_result_key(key: &str) -> bool {
     key == "id"
         || key == "ids"
+        || key == "task_ids_by_key"
         || key.ends_with("_id")
         || key.ends_with("_ids")
         || key.ends_with("_at")
@@ -1658,6 +1659,68 @@ fn materialized_ids(result: &Value, args: &Map<String, Value>) -> (Option<String
     (plan_id, task_ids)
 }
 
+/// Check the current graph, including on receipt replay, before any optional claim.
+async fn verify_materialized_graph<'a>(
+    client: &ApiClient,
+    plan_id: &str,
+    project_id: &str,
+    tasks: &'a [Value],
+    ids: &'a [String],
+) -> anyhow::Result<HashMap<&'a str, &'a str>> {
+    anyhow::ensure!(tasks.len() == ids.len(), "unique task count mismatch");
+    let by_key: HashMap<_, _> = tasks
+        .iter()
+        .zip(ids)
+        .map(|(task, id)| {
+            Ok((
+                task["key"]
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("missing task key"))?,
+                id.as_str(),
+            ))
+        })
+        .collect::<anyhow::Result<_>>()?;
+    anyhow::ensure!(by_key.len() == tasks.len(), "duplicate task key");
+    let graph = client
+        .get_json(&format!("/v1/plans/{plan_id}/graph"))
+        .await?;
+    let nodes = graph["nodes"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("missing graph nodes"))?;
+    let edges = graph["edges"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("missing graph edges"))?;
+    let project = project_id.strip_prefix("prj_").unwrap_or(project_id);
+    for (task, id) in tasks.iter().zip(ids) {
+        anyhow::ensure!(
+            nodes
+                .iter()
+                .any(|n| n["task_id"] == id.as_str() && n["project_id"] == project),
+            "missing membership in requested project for {id}"
+        );
+        for kind in ["depends_on", "blocks"] {
+            for key in task[kind].as_array().into_iter().flatten() {
+                let other = key
+                    .as_str()
+                    .and_then(|k| by_key.get(k))
+                    .ok_or_else(|| anyhow::anyhow!("unknown edge endpoint"))?;
+                let (from, to) = if kind == "blocks" {
+                    (id.as_str(), *other)
+                } else {
+                    (*other, id.as_str())
+                };
+                anyhow::ensure!(
+                    edges
+                        .iter()
+                        .any(|e| e["kind"] == kind && e["from"] == from && e["to"] == to),
+                    "missing {kind} edge {from} -> {to}"
+                );
+            }
+        }
+    }
+    Ok(by_key)
+}
+
 /// ADR-0009 plan source arguments shared by plan_materialize and
 /// plan_create: `source` (the nearest node `{ref?, label?, occurred_at?,
 /// note?, upstream?}`, validated by the server) and `git_context` pass
@@ -1698,6 +1761,28 @@ async fn dispatch_tool(client: &ApiClient, name: &str, arguments: Value) -> anyh
             if key.is_some() && args.get("claim").is_some_and(|v| !v.is_null()) {
                 anyhow::bail!("client_command_id cannot be combined with claim");
             }
+            let tasks = args
+                .get("tasks")
+                .and_then(|v| v.as_array())
+                .filter(|a| !a.is_empty())
+                .ok_or_else(|| {
+                    anyhow::anyhow!("`tasks` (non-empty array of {{title, ...}}) is required")
+                })?;
+            let graph = tasks.iter().any(|t| {
+                t.get("key").is_some_and(|v| !v.is_null())
+                    || ["depends_on", "blocks"].iter().any(|k| {
+                        t.get(*k)
+                            .is_some_and(|v| v.as_array().map_or(!v.is_null(), |a| !a.is_empty()))
+                    })
+            });
+            if graph {
+                anyhow::ensure!(
+                    tasks
+                        .iter()
+                        .all(|t| t["key"].as_str().is_some_and(|key| !key.trim().is_empty())),
+                    "every graph task needs a non-empty key"
+                );
+            }
             let plan_args = args
                 .get("plan")
                 .and_then(|v| v.as_object())
@@ -1723,6 +1808,17 @@ async fn dispatch_tool(client: &ApiClient, name: &str, arguments: Value) -> anyh
                         .pointer("/plan/project_id")
                         .and_then(Value::as_str)
                         .ok_or_else(|| anyhow::anyhow!("plan {id}: response has no project_id"))?;
+                    if let Some(requested) = plan_args
+                        .get("project_id")
+                        .and_then(Value::as_str)
+                        .filter(|_| graph)
+                    {
+                        anyhow::ensure!(
+                            requested.strip_prefix("prj_").unwrap_or(requested)
+                                == project_id.strip_prefix("prj_").unwrap_or(project_id),
+                            "plan.project_id does not match plan.id"
+                        );
+                    }
                     let stored_title = resp
                         .pointer("/plan/title")
                         .and_then(Value::as_str)
@@ -1772,13 +1868,6 @@ async fn dispatch_tool(client: &ApiClient, name: &str, arguments: Value) -> anyh
                 plan["separate"] = json!(true);
             }
             apply_plan_source(&plan_args, &mut plan)?;
-            let tasks = args
-                .get("tasks")
-                .and_then(|v| v.as_array())
-                .filter(|a| !a.is_empty())
-                .ok_or_else(|| {
-                    anyhow::anyhow!("`tasks` (non-empty array of {{title, ...}}) is required")
-                })?;
             let mut command = json!({
                 "type": "materialize_plan",
                 "plan": plan,
@@ -1788,7 +1877,25 @@ async fn dispatch_tool(client: &ApiClient, name: &str, arguments: Value) -> anyh
                 command["plan_id"] = json!(id);
             }
             let claim = args.get("claim").filter(|claim| !claim.is_null()).cloned();
-            let result = client.post_command_with_id(command, key).await?;
+            let mut result = client.post_command_with_id(command, key).await?;
+            if graph {
+                let (plan_id, task_ids) = materialized_ids(&result, &args);
+                let plan_id = plan_id.ok_or_else(|| {
+                    anyhow::anyhow!("materialize readback unconfirmed: missing plan ID")
+                })?;
+                if let Some(expected) = plan_args.get("id").and_then(Value::as_str) {
+                    anyhow::ensure!(
+                        expected.strip_prefix("pln_").unwrap_or(expected)
+                            == plan_id.strip_prefix("pln_").unwrap_or(&plan_id),
+                        "materialize readback unconfirmed: unexpected plan ID"
+                    );
+                }
+                let ids = verify_materialized_graph(client, &plan_id, &project_id, tasks, &task_ids).await
+                    .map_err(|error| anyhow::anyhow!("materialize readback unconfirmed after command response for plan {plan_id}: {error}; inspect the plan or replay the original client_command_id"))?;
+                result["task_ids_by_key"] = json!(ids);
+                result["plan_id"] = json!(plan_id);
+                result["task_ids"] = json!(task_ids);
+            }
             match claim {
                 Some(claim) => Ok(claim_after_materialize(client, &args, &claim, result).await),
                 None => Ok(result),
@@ -3962,6 +4069,9 @@ fn schema_plan_materialize() -> Value {
                         "description": {"type":"string"},
                         "priority": {"type":"string","enum":["p0","p1","p2","p3"]},
                         "due_at": {"type":"string","description":"RFC3339 timestamp."},
+                        "key": {"type":"string","description":"Local name; required on every graph task."},
+                        "depends_on": {"type":"array","items":{"type":"string"},"description":"Prerequisite keys in this plan."},
+                        "blocks": {"type":"array","items":{"type":"string"},"description":"Blocked task keys; writes global blocks relations."},
                         "acceptance_criteria": {"type":"array","items":{"type":"string"}},
                         "external_key": {"type":"string","description":"Workspace-unique idempotency key: a repeat reuses the task, appends the new context as a comment, and attaches it to this plan."}
                     },

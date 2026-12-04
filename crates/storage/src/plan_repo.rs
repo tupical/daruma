@@ -20,6 +20,13 @@ impl PlanRepo {
         Self { pool }
     }
 
+    pub async fn begin_read(&self) -> Result<sqlx::Transaction<'_, sqlx::Sqlite>> {
+        self.pool
+            .begin()
+            .await
+            .map_err(|e| CoreError::storage(e.to_string()))
+    }
+
     // ── plan queries ─────────────────────────────────────────────────────────
 
     pub async fn get(&self, id: PlanId) -> Result<Option<Plan>> {

@@ -216,7 +216,8 @@ async fn materialize_retries_replay_the_committed_batch() {
     let key = uuid::Uuid::new_v4();
     let args = json!({"client_command_id":key,
         "plan":{"project_id":project["project_id"],"title":"batch","source":{"label":"retry"}},
-        "tasks":[{"title":"first","acceptance_criteria":["present"]},{"title":"second"},{"title":"third"}]});
+        "tasks":[{"title":"first","acceptance_criteria":["present"],"depends_on":[]},
+                 {"title":"second","blocks":[]},{"title":"third","key":null}]});
     let name = "daruma_plan_materialize";
     let total = || sqlx::query_scalar::<_, i64>("SELECT count(*) FROM events").fetch_one(&app.pool);
     let before = total().await.unwrap();
@@ -314,4 +315,142 @@ async fn materialize_retries_replay_the_committed_batch() {
     legacy["plan"]["separate"] = json!(true);
     let other = call_tool(&retry, name, legacy).await;
     assert_ne!(a["plan_id"], other["plan_id"]);
+}
+
+#[tokio::test]
+async fn materialize_graph_checks_both_edge_types_and_rechecks_receipts() {
+    let app = TestAppBuilder::default().build().await;
+    let addr = spawn_server(&app).await;
+    let client = ApiClient::new(format!("http://{addr}"), app.admin_token.clone());
+    let project = call_tool(&client, "daruma_project_create", json!({"title":"graph"})).await;
+    let args = json!({"client_command_id":uuid::Uuid::new_v4(),
+        "plan":{"project_id":project["project_id"],"title":"workflow","source":{"label":"graph"}},
+        "tasks":[{"key":"deploy","title":"Deploy","depends_on":["test"]},
+                 {"key":"build","title":"Build","blocks":["test"]},
+                 {"key":"test","title":"Test"}]});
+    let name = "daruma_plan_materialize";
+    let count_events =
+        || sqlx::query_scalar::<_, i64>("SELECT count(*) FROM events").fetch_one(&app.pool);
+    let before = count_events().await.unwrap();
+    use daruma_auth::{Capability, ProjectFilter};
+    let (token, _) = common::mint_pat(
+        &app.auth_store(),
+        [Capability::PlanWrite, Capability::PlanRead].into(),
+        ProjectFilter::All,
+    )
+    .await;
+    let limited = ApiClient::new(format!("http://{addr}"), token);
+    let denied = dispatch(&limited, name, args.clone()).await;
+    assert!(
+        denied.to_string().contains("task_relation:write"),
+        "{denied}"
+    );
+    let (token, _) = common::mint_pat(
+        &app.auth_store(),
+        [Capability::PlanWrite, Capability::TaskRelationWrite].into(),
+        ProjectFilter::Only { projects: vec![] },
+    )
+    .await;
+    let outside = ApiClient::new(format!("http://{addr}"), token);
+    assert_eq!(
+        dispatch(&outside, name, args.clone()).await["isError"],
+        true
+    );
+    assert_eq!(count_events().await.unwrap(), before);
+    for (index, field, value) in [
+        (0, "depends_on", json!(["test", "test"])),
+        (0, "depends_on", json!([uuid::Uuid::new_v4()])),
+        (0, "id", json!(uuid::Uuid::new_v4())),
+        (0, "project_id", json!(uuid::Uuid::new_v4())),
+        (2, "key", json!("build")),
+        (2, "key", Value::Null),
+        (2, "depends_on", json!(["deploy"])),
+        (2, "blocks", json!(["build"])),
+        (0, "blocks", json!(["build"])),
+        (0, "blocks", json!(["deploy"])),
+        (2, "depends_on", json!(["build"])),
+    ] {
+        let mut bad = args.clone();
+        bad["tasks"][index][field] = value;
+        let response = dispatch(&client, name, bad).await;
+        assert_eq!(response["isError"], true, "{field}: {response}");
+        assert_eq!(count_events().await.unwrap(), before);
+    }
+    let (a, b) = tokio::join!(
+        call_tool(&client, name, args.clone()),
+        call_tool(&client, name, args.clone())
+    );
+    assert_eq!(a, b);
+    let ids = &a["task_ids_by_key"];
+    assert_eq!(
+        a["task_ids"],
+        json!([ids["deploy"], ids["build"], ids["test"]])
+    );
+    let graph = client
+        .get_json(&format!(
+            "/v1/plans/{}/graph",
+            a["plan_id"].as_str().unwrap()
+        ))
+        .await
+        .unwrap();
+    assert_eq!(graph["nodes"].as_array().unwrap().len(), 3);
+    assert_eq!(graph["edges"].as_array().unwrap().len(), 2);
+    for (from, to, kind) in [
+        ("build", "test", "blocks"),
+        ("test", "deploy", "depends_on"),
+    ] {
+        assert!(graph["edges"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"from":ids[from],"to":ids[to],"kind":kind})));
+    }
+    // A later ordinary link must not close a mixed cycle through this plan.
+    let inverse = dispatch(
+        &client,
+        "daruma_link",
+        json!({"from":ids["deploy"],"to":ids["build"],"kind":"blocks"}),
+    )
+    .await;
+    assert!(inverse.to_string().contains("cycle_detected"), "{inverse}");
+    let after = count_events().await.unwrap();
+    let inverse_member = dispatch(
+        &client,
+        "daruma_plan_add_task",
+        json!({"plan_id":a["plan_id"],"task_id":ids["build"],"depends_on":[ids["deploy"]]}),
+    )
+    .await;
+    assert!(
+        inverse_member.to_string().contains("cycle_detected"),
+        "{inverse_member}"
+    );
+    assert_eq!(count_events().await.unwrap(), after);
+    sqlx::query("DELETE FROM task_relations WHERE kind='blocks'")
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let unconfirmed = dispatch(&client, name, args).await;
+    assert_eq!(unconfirmed["isError"], true);
+    assert!(
+        unconfirmed.to_string().contains("readback unconfirmed"),
+        "{unconfirmed}"
+    );
+    assert_eq!(count_events().await.unwrap(), after);
+
+    let (token, _) = common::mint_pat(
+        &app.auth_store(),
+        [Capability::PlanWrite, Capability::TaskRelationWrite].into(),
+        ProjectFilter::All,
+    )
+    .await;
+    let write_only = ApiClient::new(format!("http://{addr}"), token);
+    let private = json!({"plan":{"project_id":project["project_id"],"title":"write only","separate":true,"source":{"label":"readback"}},"tasks":[{"key":"a","title":"A"}], "client_command_id":uuid::Uuid::new_v4()});
+    let failed = dispatch(&write_only, name, private.clone()).await;
+    assert!(
+        failed.to_string().contains("readback unconfirmed"),
+        "{failed}"
+    );
+    let committed = count_events().await.unwrap();
+    assert!(committed > after);
+    assert_eq!(dispatch(&write_only, name, private).await["isError"], true);
+    assert_eq!(count_events().await.unwrap(), committed);
 }

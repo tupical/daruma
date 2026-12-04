@@ -3978,6 +3978,11 @@ async fn dispatch_command(
     // Idempotency (Linear A.1): claim the key before the mutation runs so a
     // concurrent retry replays this result instead of executing again.
     let ccid = envelope.client_command_id;
+    if matches!(&envelope.command, Command::MaterializePlan { tasks, .. } if tasks.iter().any(|t| !t.blocks.is_empty()))
+    {
+        auth.require(Capability::TaskRelationWrite)
+            .map_err(ApiError::from_missing_cap)?;
+    }
     if let (Some(id), Command::MaterializePlan { plan, plan_id, .. }) = (ccid, &envelope.command) {
         use sha2::{Digest, Sha256};
         if !auth.scope.projects.allows(Some(plan.project_id)) {

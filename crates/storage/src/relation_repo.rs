@@ -26,6 +26,21 @@ impl RelationRepo {
     /// Returns `CoreError::Conflict("relation_exists …")` when a row with the
     /// same `(from_task, to_task, kind)` already exists (UNIQUE violation).
     pub async fn insert(&self, relation: &Relation) -> Result<()> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| CoreError::storage(e.to_string()))?;
+        Self::insert_on(&mut tx, relation).await?;
+        tx.commit()
+            .await
+            .map_err(|e| CoreError::storage(e.to_string()))
+    }
+
+    pub async fn insert_on(conn: &mut sqlx::SqliteConnection, relation: &Relation) -> Result<()> {
+        if relation.kind == RelationKind::Blocks {
+            Self::check_dependency(conn, None, relation.from, relation.to).await?;
+        }
         let actor_json = serde_json::to_string(&relation.created_by)
             .map_err(|e| CoreError::serde(e.to_string()))?;
         let kind_str = kind_to_str(relation.kind);
@@ -40,7 +55,7 @@ impl RelationRepo {
         .bind(kind_str)
         .bind(relation.created_at.to_rfc3339())
         .bind(actor_json)
-        .execute(&self.pool)
+        .execute(conn)
         .await;
 
         match result {
@@ -55,6 +70,34 @@ impl RelationRepo {
             }
             Err(e) => Err(CoreError::storage(e.to_string())),
         }
+    }
+
+    /// Walk prerequisites from the proposed blocker under the same SQLite write lock.
+    pub async fn check_dependency(
+        conn: &mut sqlx::SqliteConnection,
+        plan: Option<daruma_shared::PlanId>,
+        from: TaskId,
+        to: TaskId,
+    ) -> Result<()> {
+        let cycle: bool = sqlx::query_scalar(
+            "WITH RECURSIVE ancestors(id, plan_id) AS (
+                SELECT ?, ? UNION
+                SELECT r.from_task, a.plan_id FROM task_relations r JOIN ancestors a ON r.to_task=a.id WHERE r.kind='blocks'
+                UNION
+                SELECT 'tsk_' || d.value, p.plan_id FROM plan_tasks p JOIN ancestors a ON p.task_id=a.id,
+                       json_each(p.depends_on_json) d WHERE a.plan_id IS NULL OR a.plan_id=p.plan_id
+            ) SELECT EXISTS(SELECT 1 FROM ancestors WHERE id=?)",
+        )
+        .bind(from.to_string())
+        .bind(plan.map(|p| p.to_string()))
+        .bind(to.to_string())
+        .fetch_one(conn)
+        .await
+        .map_err(|e| CoreError::storage(e.to_string()))?;
+        if cycle {
+            return Err(CoreError::validation("cycle_detected"));
+        }
+        Ok(())
     }
 
     /// Update the `kind` of an existing relation row (§3.7.2 / LIN A.3).
@@ -128,6 +171,13 @@ impl RelationRepo {
     /// guarantee (a single relation appears once because its primary key is
     /// unique).
     pub async fn list_by_task_ids(&self, task_ids: &[TaskId]) -> Result<Vec<Relation>> {
+        Self::list_by_task_ids_on(&self.pool, task_ids).await
+    }
+
+    pub async fn list_by_task_ids_on<'e>(
+        executor: impl sqlx::SqliteExecutor<'e>,
+        task_ids: &[TaskId],
+    ) -> Result<Vec<Relation>> {
         if task_ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -154,7 +204,7 @@ impl RelationRepo {
         }
 
         let rows = q
-            .fetch_all(&self.pool)
+            .fetch_all(executor)
             .await
             .map_err(|e| CoreError::storage(e.to_string()))?;
 

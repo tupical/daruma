@@ -267,6 +267,13 @@ impl TaskRepo {
     }
 
     pub async fn get_many(&self, ids: &[TaskId]) -> Result<Vec<Task>> {
+        Self::get_many_on(&self.pool, ids).await
+    }
+
+    pub async fn get_many_on<'e>(
+        executor: impl sqlx::SqliteExecutor<'e>,
+        ids: &[TaskId],
+    ) -> Result<Vec<Task>> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -287,7 +294,7 @@ impl TaskRepo {
             q = q.bind(id.to_string());
         }
         let rows = q
-            .fetch_all(&self.pool)
+            .fetch_all(executor)
             .await
             .map_err(|e| CoreError::storage(e.to_string()))?;
         rows.iter().map(row_to_task).collect()

@@ -172,15 +172,7 @@ fn sample_envelope() -> EventEnvelope {
             task: daruma_domain::NewTask {
                 id: Some(TaskId::new()),
                 project_id: Some(ProjectId::new()),
-                title: "hello".into(),
-                description: None,
-                status: None,
-                priority: None,
-                triage_state: None,
-                due_at: None,
-                external_key: None,
-                acceptance_criteria: Vec::new(),
-                source_event_id: None,
+                ..daruma_domain::NewTask::new("hello")
             },
         },
     )

@@ -1754,15 +1754,10 @@ mod tests {
                     task: NewTask {
                         id: Some(id),
                         project_id: Some(project_id),
-                        title: title.into(),
                         description: Some("Task body".into()),
                         status: Some(Status::Todo),
                         priority: Some(Priority::P2),
-                        triage_state: None,
-                        due_at: None,
-                        external_key: None,
-                        acceptance_criteria: Vec::new(),
-                        source_event_id: None,
+                        ..NewTask::new(title)
                     },
                 },
             ))
@@ -2226,15 +2221,10 @@ mod tests {
                     task: NewTask {
                         id: Some(task_id),
                         project_id: Some(project_id),
-                        title: format!("Task {i}"),
                         description: Some("Synthetic task".into()),
                         status: Some(Status::Todo),
                         priority: Some(Priority::P3),
-                        triage_state: None,
-                        due_at: None,
-                        external_key: None,
-                        acceptance_criteria: Vec::new(),
-                        source_event_id: None,
+                        ..NewTask::new(format!("Task {i}"))
                     },
                 },
             ))
@@ -2292,15 +2282,10 @@ mod tests {
                     task: NewTask {
                         id: Some(task_id),
                         project_id: Some(project_id),
-                        title: title.into(),
                         description: Some("Search body".into()),
                         status: Some(Status::Todo),
                         priority: Some(Priority::P2),
-                        triage_state: None,
-                        due_at: None,
-                        external_key: None,
-                        acceptance_criteria: Vec::new(),
-                        source_event_id: None,
+                        ..NewTask::new(title)
                     },
                 },
             ))
@@ -2405,15 +2390,9 @@ mod tests {
                     task: NewTask {
                         id: Some(task_id),
                         project_id: Some(project_id),
-                        title: title.into(),
-                        description: None,
                         status: Some(Status::Todo),
                         priority: Some(Priority::P2),
-                        triage_state: None,
-                        due_at: None,
-                        external_key: None,
-                        acceptance_criteria: Vec::new(),
-                        source_event_id: None,
+                        ..NewTask::new(title)
                     },
                 },
             ))
@@ -2470,15 +2449,10 @@ mod tests {
                     task: NewTask {
                         id: Some(id),
                         project_id: Some(project_id),
-                        title: title.into(),
                         description: Some(String::new()),
                         status: Some(Status::Todo),
                         priority: Some(Priority::P2),
-                        triage_state: None,
-                        due_at: None,
-                        external_key: None,
-                        acceptance_criteria: Vec::new(),
-                        source_event_id: None,
+                        ..NewTask::new(title)
                     },
                 },
             ))
@@ -2522,15 +2496,10 @@ mod tests {
                     task: NewTask {
                         id: Some(id),
                         project_id: Some(project_id),
-                        title: title.into(),
                         description: Some(String::new()),
                         status: Some(status),
                         priority: Some(Priority::P2),
-                        triage_state: None,
-                        due_at: None,
-                        external_key: None,
-                        acceptance_criteria: Vec::new(),
-                        source_event_id: None,
+                        ..NewTask::new(title)
                     },
                 },
             ))
@@ -2567,15 +2536,10 @@ mod tests {
                     task: NewTask {
                         id: Some(id),
                         project_id: Some(project_id),
-                        title: title.into(),
                         description: Some(String::new()),
                         status: Some(Status::Todo),
                         priority: Some(Priority::P2),
-                        triage_state: None,
-                        due_at: None,
-                        external_key: None,
-                        acceptance_criteria: Vec::new(),
-                        source_event_id: None,
+                        ..NewTask::new(title)
                     },
                 },
             ))

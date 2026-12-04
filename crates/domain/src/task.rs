@@ -254,6 +254,13 @@ impl Task {
 /// Input for creating a task. Most fields optional.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct NewTask {
+    /// Request-local names, consumed before materialization emits TaskCreated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocks: Vec<String>,
     /// Structured task-scoped criteria recorded on intake.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub acceptance_criteria: Vec<String>,
@@ -292,6 +299,9 @@ pub struct NewTask {
 impl NewTask {
     pub fn new(title: impl Into<String>) -> Self {
         Self {
+            key: None,
+            depends_on: Vec::new(),
+            blocks: Vec::new(),
             id: None,
             project_id: None,
             title: title.into(),

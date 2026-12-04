@@ -643,6 +643,8 @@ impl CommandHandler {
         // `source_event_id` to point at the real `PlanCreated` event id, which
         // only exists once envelopes are built below. Note the command now.
         let materialising = matches!(cmd, Command::MaterializePlan { .. });
+        let adding_dependencies =
+            matches!(&cmd, Command::AddPlanTask { depends_on: Some(deps), .. } if !deps.is_empty());
         let splitting = matches!(cmd, Command::SplitTask { .. });
         // ADR-0009: resolve/check the plan source under the command lock, so
         // the policy check, auto-parent lookup and plan creation are atomic.
@@ -938,7 +940,7 @@ impl CommandHandler {
             )
         });
 
-        if materialising {
+        if materialising || adding_dependencies {
             let pool = self.projects.pool();
             let mut tx = pool
                 .begin_with("BEGIN IMMEDIATE")
@@ -972,12 +974,45 @@ impl CommandHandler {
                         return Err(CoreError::conflict(format!("task {id} already exists")));
                     }
                 }
+                if let Event::PlanTaskAdded {
+                    plan_id,
+                    task_id,
+                    depends_on,
+                    ..
+                } = &envelope.payload
+                {
+                    for dep in depends_on {
+                        RelationRepo::check_dependency(&mut tx, Some(*plan_id), *dep, *task_id)
+                            .await?;
+                    }
+                }
                 let event = daruma_storage::SqliteEventStore::append_tx(&mut tx, envelope).await?;
                 self.tasks.apply_event_tx(&mut tx, &event).await?;
                 self.comments.apply_event_tx(&mut tx, &event).await?;
                 self.activity.apply_event_tx(&mut tx, &event).await?;
                 daruma_storage::PlanRepo::apply_materialize_tx(&mut tx, &event).await?;
                 match &event.payload {
+                    Event::TaskLinked {
+                        relation_id,
+                        from,
+                        to,
+                        kind,
+                        actor,
+                        occurred_at,
+                    } => {
+                        RelationRepo::insert_on(
+                            &mut tx,
+                            &Relation {
+                                id: *relation_id,
+                                from: *from,
+                                to: *to,
+                                kind: *kind,
+                                created_by: actor.clone(),
+                                created_at: *occurred_at,
+                            },
+                        )
+                        .await?;
+                    }
                     Event::EvidenceRecorded { evidence } => {
                         EvidenceRepo::insert_on(&mut *tx, evidence).await?
                     }
@@ -988,6 +1023,7 @@ impl CommandHandler {
                     | Event::TaskCreated { .. }
                     | Event::TaskUpdated { .. }
                     | Event::PlanTaskAdded { .. }
+                    | Event::PlanModifiedByHuman { .. }
                     | Event::TaskCommented { .. }
                     | Event::CommentAdded { .. }
                     | Event::OperationalMetricRecorded { .. }
@@ -4566,7 +4602,20 @@ impl CommandHandler {
         let mut events = Vec::new();
         let mut position = target.first_position;
         let mut batch_external_keys = std::collections::HashSet::new();
+        let graph = tasks
+            .iter()
+            .any(|t| t.key.is_some() || !t.depends_on.is_empty() || !t.blocks.is_empty());
+        let mut ids = std::collections::HashMap::new();
+        let mut requests = Vec::new();
         for mut task in tasks {
+            let key = task.key.take();
+            let depends_on = std::mem::take(&mut task.depends_on);
+            let blocks = std::mem::take(&mut task.blocks);
+            if graph && (task.id.is_some() || task.project_id.is_some_and(|p| p != project_id)) {
+                return Err(CoreError::validation(
+                    "graph tasks use local keys and the plan project",
+                ));
+            }
             let t_title = task.title.trim().to_string();
             if t_title.is_empty() {
                 return Err(CoreError::validation("task title must not be empty"));
@@ -4637,6 +4686,17 @@ impl CommandHandler {
                 }
                 task_id
             };
+            if graph {
+                let key = key
+                    .filter(|k| !k.trim().is_empty() && k.trim() == k)
+                    .ok_or_else(|| {
+                        CoreError::validation("every graph task needs a non-empty key")
+                    })?;
+                if ids.insert(key, task_id).is_some() {
+                    return Err(CoreError::validation("duplicate task key"));
+                }
+                requests.push((task_id, depends_on, blocks));
+            }
             if target.members.contains(&task_id) {
                 continue;
             }
@@ -4647,6 +4707,56 @@ impl CommandHandler {
                 depends_on: Vec::new(),
             });
             position += 1;
+        }
+        let resolve = |key: &String| {
+            ids.get(key)
+                .copied()
+                .ok_or_else(|| CoreError::validation(format!("unknown local task key: {key}")))
+        };
+        let mut edges = std::collections::HashSet::new();
+        let mut memberships = std::collections::HashMap::new();
+        for (task_id, deps, blocks) in requests {
+            for dep in deps {
+                let from = resolve(&dep)?;
+                if !edges.insert((from, task_id)) {
+                    return Err(CoreError::validation("duplicate dependency"));
+                }
+                if target.members.contains(&task_id) {
+                    return Err(CoreError::validation(
+                        "cannot replace dependencies of an existing member",
+                    ));
+                }
+                memberships
+                    .entry(task_id)
+                    .or_insert_with(Vec::new)
+                    .push(from);
+            }
+            for key in blocks {
+                let to = resolve(&key)?;
+                if !edges.insert((task_id, to)) {
+                    return Err(CoreError::validation("duplicate dependency"));
+                }
+                events.push(Event::TaskLinked {
+                    relation_id: RelationId::new(),
+                    from: task_id,
+                    to,
+                    kind: daruma_domain::RelationKind::Blocks,
+                    actor: actor.clone(),
+                    occurred_at: time::now(),
+                });
+            }
+        }
+        for event in &mut events {
+            if let Event::PlanTaskAdded {
+                task_id,
+                depends_on,
+                ..
+            } = event
+            {
+                if let Some(deps) = memberships.remove(task_id) {
+                    *depends_on = deps;
+                }
+            }
         }
         Ok(events)
     }
@@ -4670,6 +4780,15 @@ impl CommandHandler {
             .get(plan_id)
             .await?
             .ok_or_else(|| CoreError::not_found(format!("plan {plan_id}")))?;
+        if plan.project_id != existing.project_id
+            && tasks.iter().any(|task| {
+                task.key.is_some() || !task.depends_on.is_empty() || !task.blocks.is_empty()
+            })
+        {
+            return Err(CoreError::validation(
+                "graph project does not match existing plan",
+            ));
+        }
         if existing.archived_at.is_some() {
             return Err(CoreError::validation(format!(
                 "plan {plan_id} is archived: tasks cannot be added to it, materialize a new plan"
