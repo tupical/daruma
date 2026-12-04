@@ -454,3 +454,210 @@ async fn materialize_graph_checks_both_edge_types_and_rechecks_receipts() {
     assert_eq!(dispatch(&write_only, name, private).await["isError"], true);
     assert_eq!(count_events().await.unwrap(), committed);
 }
+
+#[tokio::test]
+async fn typed_workflow_replay_scope_choice_and_readback() {
+    use daruma_auth::{Capability, ProjectFilter};
+    let app = TestAppBuilder::default().build().await;
+    let base = format!("http://{}", spawn_server(&app).await);
+    let client = ApiClient::new(base.clone(), app.admin_token.clone());
+    let project = call_tool(
+        &client,
+        "daruma_project_create",
+        json!({"title":"workflow"}),
+    )
+    .await;
+    let pid = &project["project_id"];
+    let upsert = "daruma_plan_upsert";
+    let resume = "daruma_workspace_resume";
+    let prompt = call_tool(
+        &client,
+        upsert,
+        json!({"project_id":null,"tasks":null,"plan_id":null,"title":null}),
+    )
+    .await;
+    assert_eq!(
+        prompt["missing_fields"],
+        json!(["client_command_id", "project_id", "tasks", "title"])
+    );
+    assert_eq!(prompt["outcome"], "needs_input");
+    assert_eq!(prompt["allowed_next_actions"], json!([upsert]));
+    let mut args = json!({"client_command_id":uuid::Uuid::new_v4(),"project_id":pid,
+        "title":"Release","source":"issue:release","tasks":[
+        {"key":"test","title":"Test"},{"key":"ship","title":"Ship","depends_on":["test"]}]});
+    let mut incomplete = args.clone();
+    incomplete["tasks"][0] = json!({"key":null,"title":null});
+    let prompt = call_tool(&client, upsert, incomplete).await;
+    assert_eq!(prompt["outcome"], "needs_input");
+    assert_eq!(
+        prompt["missing_fields"],
+        json!(["tasks[0].key", "tasks[0].title"])
+    );
+    args["separate"] = Value::Null;
+    args["plan_id"] = Value::Null;
+    args["tasks"][0] = json!({"key":"test","title":"Test","acceptance_criteria":null,"depends_on":null,"blocks":null});
+    let (token, _) = common::mint_pat(
+        &app.auth_store(),
+        [
+            Capability::PlanRead,
+            Capability::TaskRead,
+            Capability::PlanWrite,
+        ]
+        .into(),
+        ProjectFilter::Only { projects: vec![] },
+    )
+    .await;
+    let outside = ApiClient::new(base, token);
+    assert_eq!(
+        dispatch(&outside, upsert, args.clone()).await["isError"],
+        true
+    );
+    assert_eq!(
+        dispatch(&outside, resume, json!({"project_id":pid})).await["isError"],
+        true
+    );
+    let (a, b) = tokio::join!(
+        call_tool(&client, upsert, args.clone()),
+        call_tool(&client, upsert, args.clone())
+    );
+    assert_eq!(a["outcome"], "verified", "{a}");
+    assert_eq!(a, b);
+    let plan = &a["plan_id"];
+    let read = call_tool(&client, resume, json!({"project_id":pid})).await;
+    assert_eq!(read["plans"]["items"][0]["id"], *plan);
+    assert_eq!(read["tasks"]["items"].as_array().unwrap().len(), 2);
+    let graph = call_tool(&client, "daruma_plan_graph", json!({"plan_id":plan})).await;
+    assert_eq!(graph["nodes"].as_array().unwrap().len(), 2);
+    assert_eq!(graph["edges"].as_array().unwrap().len(), 1);
+    args["client_command_id"] = json!(uuid::Uuid::new_v4());
+    let choice = call_tool(&client, upsert, args.clone()).await;
+    assert_eq!(
+        choice["allowed_next_actions"],
+        json!(["ask", "reuse", "separate"]),
+        "{choice}"
+    );
+    let append = json!({"client_command_id":uuid::Uuid::new_v4(),"plan_id":plan,
+        "project_id":pid,"tasks":[{"key":"announce","title":"Announce"}]});
+    let mut mismatch = append.clone();
+    mismatch["project_id"] = json!(uuid::Uuid::new_v4());
+    let response = dispatch(&client, upsert, mismatch).await;
+    assert_eq!(response["isError"], true);
+    assert!(response
+        .to_string()
+        .contains("plan.project_id does not match plan.id"));
+    assert_eq!(call_tool(&client, upsert, append).await["plan_id"], *plan);
+    args["separate"] = json!(true);
+    assert_ne!(call_tool(&client, upsert, args).await["plan_id"], *plan);
+}
+
+#[tokio::test]
+async fn finish_requires_live_generation_and_only_hands_off_once() {
+    use daruma_auth::{Capability, ProjectFilter};
+    let app = TestAppBuilder::default().rule_engine_gate().build().await;
+    let base = format!("http://{}", spawn_server(&app).await);
+    let client = ApiClient::new(base.clone(), app.admin_token.clone());
+    let pid = call_tool(&client, "daruma_project_create", json!({"title":"finish"})).await
+        ["project_id"]
+        .clone();
+    let plan = call_tool(&client,"daruma_plan_upsert",json!({"client_command_id":uuid::Uuid::new_v4(),
+        "project_id":pid,"title":"Work","source":"issue:finish","tasks":[{"key":"work","title":"Work"}]})).await;
+    let caps = [
+        Capability::TaskRead,
+        Capability::TaskWrite,
+        Capability::CommentRead,
+        Capability::CommentWrite,
+        Capability::PlanRead,
+        Capability::RunWrite,
+    ]
+    .into();
+    let (token, _) = common::mint_pat(
+        &app.auth_store(),
+        caps,
+        ProjectFilter::Only {
+            projects: vec![serde_json::from_value(pid.clone()).unwrap()],
+        },
+    )
+    .await;
+    let client = ApiClient::new(base.clone(), token);
+    let started = call_tool(
+        &client,
+        "daruma_plan_drain_next",
+        json!({"plan_id":plan["plan_id"],"expected_task_id":plan["task_ids_by_key"]["work"]}),
+    )
+    .await;
+    let id = &started["task_id"];
+    let stale = json!({"task_id":id,"claim_id":started["claim"]["claim_id"],"project_id":pid,"summary":"ready for independent review"});
+    call_tool(&client, "daruma_release", json!({"task_id":id})).await;
+    let renewed = call_tool(
+        &client,
+        "daruma_plan_drain_next",
+        json!({"plan_id":plan["plan_id"],"run_id":started["run_id"],"expected_task_id":id}),
+    )
+    .await;
+    let mut request = stale.clone();
+    request["claim_id"] = renewed["claim"]["claim_id"].clone();
+    assert_ne!(request["claim_id"], stale["claim_id"]);
+    let name = "daruma_task_finish";
+    assert!(dispatch(&client, name, stale)
+        .await
+        .to_string()
+        .contains("claim_changed"));
+    let (token, _) = common::mint_pat(
+        &app.auth_store(),
+        [
+            Capability::TaskRead,
+            Capability::TaskWrite,
+            Capability::CommentWrite,
+        ]
+        .into(),
+        ProjectFilter::All,
+    )
+    .await;
+    let other_project = daruma_shared::ProjectId::new();
+    let (outside_token, _) = common::mint_pat(
+        &app.auth_store(),
+        caps,
+        ProjectFilter::Only {
+            projects: vec![other_project],
+        },
+    )
+    .await;
+    let outside = ApiClient::new(base.clone(), outside_token);
+    let mut foreign_body = request.clone();
+    foreign_body["project_id"] = json!(other_project);
+    for (caller, body) in [
+        (&outside, &request),
+        (&outside, &foreign_body),
+        (&client, &foreign_body),
+    ] {
+        let denied = dispatch(caller, name, body.clone()).await;
+        assert_eq!(denied["isError"], true, "{denied}");
+        assert!(denied.to_string().contains("403"), "{denied}");
+    }
+    let foreign = ApiClient::new(base, token);
+    assert!(dispatch(&foreign, name, request.clone())
+        .await
+        .to_string()
+        .contains("claim_changed"));
+    let (a, b) = tokio::join!(
+        dispatch(&client, name, request.clone()),
+        dispatch(&client, name, request)
+    );
+    let (accepted, refused) = if a["isError"] == true { (b, a) } else { (a, b) };
+    let receipt: Value =
+        serde_json::from_str(accepted["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(receipt["outcome"], "in_review", "{accepted}");
+    assert!(refused.to_string().contains("claim_changed"), "{refused}");
+    let state = call_tool(&client, "daruma_get", json!({"id":id,"comments":true})).await;
+    assert_eq!(state["status"], "in_review");
+    assert_eq!(state["current_claim"]["run_id"], started["run_id"]);
+    assert_eq!(
+        state["comments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["body"] == "ready for independent review")
+            .count(),
+        1
+    );
+}

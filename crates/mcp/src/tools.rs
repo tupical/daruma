@@ -15,6 +15,8 @@ use crate::client::ApiClient;
 use crate::session_metadata;
 use crate::workspace;
 
+mod workflow;
+
 /// In-memory store of one-time confirm tokens used by `daruma_project_delete`.
 ///
 /// `token → (project_id, issued_at)`.  Tokens expire after [`CONFIRM_TTL`].
@@ -1201,6 +1203,21 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
             schema_with_id("version_id"),
             Dom::History, F, X, Ann::Destructive,
         ),
+        tool(
+            "daruma_workspace_resume", "Resume project work",
+            "Read active plans and tasks for one project, most recent plans first. Pages are independent snapshots.",
+            workflow::resume_schema(), Dom::Projects, F, C, Ann::Read,
+        ),
+        tool(
+            "daruma_task_finish", "Submit work for review",
+            "Hand off the current claim generation with an outcome summary. Leaves run closure and independent review separate.",
+            workflow::finish_schema(), Dom::Tasks, F, C, Ann::Write,
+        ),
+        tool(
+            "daruma_plan_upsert", "Create or extend a plan",
+            "Write keyed tasks and edges, then verify membership and edges. Replay identical input and UUID after an unknown outcome. Source URI follows project policy.",
+            workflow::upsert_schema(), Dom::Plans, F, C, Ann::WriteIdem,
+        ),
     ]
 }
 
@@ -1399,6 +1416,12 @@ fn is_echo(value: &Value, sent: &[Value]) -> bool {
 /// (deliberately not advertised in input schemas — `tools/list` size is a
 /// separate budget; the field validates because schemas allow extra keys).
 pub async fn call_tool(client: &ApiClient, name: &str, arguments: Value) -> anyhow::Result<Value> {
+    match name {
+        "daruma_workspace_resume" => return workflow::resume(client, arguments).await,
+        "daruma_task_finish" => return workflow::finish(client, arguments).await,
+        "daruma_plan_upsert" => return workflow::upsert(client, arguments).await,
+        _ => {}
+    }
     let args = arguments.as_object().cloned().unwrap_or_default();
     let verbose = args
         .get("verbose")
@@ -1742,6 +1765,18 @@ fn apply_plan_source(args: &Map<String, Value>, plan: &mut Value) -> anyhow::Res
     Ok(())
 }
 
+// Only command submission and its subsequent readback can leave a write unconfirmed.
+#[derive(Debug)]
+struct MaterializeWriteError(anyhow::Error);
+
+impl std::fmt::Display for MaterializeWriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for MaterializeWriteError {}
+
 /// Raw dispatch by tool name, without the mutation-response projection.
 async fn dispatch_tool(client: &ApiClient, name: &str, arguments: Value) -> anyhow::Result<Value> {
     let args = arguments.as_object().cloned().unwrap_or_default();
@@ -1877,21 +1912,29 @@ async fn dispatch_tool(client: &ApiClient, name: &str, arguments: Value) -> anyh
                 command["plan_id"] = json!(id);
             }
             let claim = args.get("claim").filter(|claim| !claim.is_null()).cloned();
-            let mut result = client.post_command_with_id(command, key).await?;
+            let mut result = client
+                .post_command_with_id(command, key)
+                .await
+                .map_err(MaterializeWriteError)?;
             if graph {
                 let (plan_id, task_ids) = materialized_ids(&result, &args);
                 let plan_id = plan_id.ok_or_else(|| {
-                    anyhow::anyhow!("materialize readback unconfirmed: missing plan ID")
+                    MaterializeWriteError(anyhow::anyhow!(
+                        "materialize readback unconfirmed: missing plan ID"
+                    ))
                 })?;
                 if let Some(expected) = plan_args.get("id").and_then(Value::as_str) {
-                    anyhow::ensure!(
-                        expected.strip_prefix("pln_").unwrap_or(expected)
-                            == plan_id.strip_prefix("pln_").unwrap_or(&plan_id),
-                        "materialize readback unconfirmed: unexpected plan ID"
-                    );
+                    if expected.strip_prefix("pln_").unwrap_or(expected)
+                        != plan_id.strip_prefix("pln_").unwrap_or(&plan_id)
+                    {
+                        return Err(MaterializeWriteError(anyhow::anyhow!(
+                            "materialize readback unconfirmed: unexpected plan ID"
+                        ))
+                        .into());
+                    }
                 }
                 let ids = verify_materialized_graph(client, &plan_id, &project_id, tasks, &task_ids).await
-                    .map_err(|error| anyhow::anyhow!("materialize readback unconfirmed after command response for plan {plan_id}: {error}; inspect the plan or replay the original client_command_id"))?;
+                    .map_err(|error| MaterializeWriteError(anyhow::anyhow!("materialize readback unconfirmed after command response for plan {plan_id}: {error}; inspect the plan or replay the original client_command_id")))?;
                 result["task_ids_by_key"] = json!(ids);
                 result["plan_id"] = json!(plan_id);
                 result["task_ids"] = json!(task_ids);

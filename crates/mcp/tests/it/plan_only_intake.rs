@@ -374,3 +374,28 @@ async fn plan_materialize_appends_by_plan_id() {
         .contains("`plan.title` is required"));
     assert!(captured.is_empty());
 }
+
+#[tokio::test]
+async fn upsert_classifies_failed_reads_by_submission_phase() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = ApiClient::new(format!("http://{}", listener.local_addr().unwrap()), "test");
+    let router = Router::new().fallback(|| async { StatusCode::SERVICE_UNAVAILABLE });
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let tool = "daruma_plan_upsert";
+    let mut input = json!({"project_id":uuid::Uuid::new_v4(),"plan_id":uuid::Uuid::new_v4(),
+        "client_command_id":uuid::Uuid::new_v4(),"tasks":[{"key":"check","title":"Check"}]});
+    let error = call_tool(&client, tool, input.clone()).await.unwrap_err();
+    assert!(error.to_string().contains("503"), "{error}");
+
+    input["plan_id"] = Value::Null;
+    input["title"] = json!("Release");
+    let uncertain = call_tool(&client, tool, input.clone()).await.unwrap();
+    assert_eq!(uncertain["outcome"], "unconfirmed");
+    server.abort();
+
+    // An empty HTTP 200 command receipt cannot confirm the materialized graph.
+    let (receipt, requests) = with_recording_server(tool, input).await;
+    assert_eq!(requests[0].path, "/v1/commands");
+    assert_eq!(receipt.unwrap()["outcome"], "unconfirmed");
+}

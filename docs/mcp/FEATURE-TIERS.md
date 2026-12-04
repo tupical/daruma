@@ -10,9 +10,9 @@
 
 | domain | Core | Enhancing | Extending |
 |---|---:|---:|---:|
-| Plans | 9 | 8 | 2 |
-| Tasks | 7 | 5 | 3 |
-| Projects | 3 | 4 | 2 |
+| Plans | 10 | 8 | 2 |
+| Tasks | 8 | 5 | 3 |
+| Projects | 4 | 4 | 2 |
 | Admin | 0 | 5 | 2 |
 | Coordination | 0 | 24 | 1 |
 | Ai | 0 | 0 | 1 |
@@ -24,7 +24,7 @@
 | Relations | 0 | 3 | 0 |
 | Documents | 0 | 0 | 9 |
 | History | 0 | 0 | 6 |
-| ИТОГО | 19 | 61 | 50 |
+| ИТОГО | 22 | 61 | 50 |
 
 ## Plans
 
@@ -49,6 +49,7 @@
 | `daruma_plan_graph` | Extending / расширяющие | `full` | Read plan DAG | read |
 | `daruma_plan_fanout` | Extending / расширяющие | `full` | Plan execution waves | read |
 | `daruma_bulk_attach_to_plan` | Enhancing / усиливающие | `full` | Bulk attach tasks to plan | write |
+| `daruma_plan_upsert` | Core / основные | `full` | Create or extend a plan | write |
 
 ## Tasks
 
@@ -69,6 +70,7 @@
 | `daruma_bulk_set_status` | Enhancing / усиливающие | `full` | Bulk set task status | write |
 | `daruma_comment` | Enhancing / усиливающие | `default` | Comment on task | write |
 | `daruma_can_start` | Extending / расширяющие | `default` | Check task readiness | read |
+| `daruma_task_finish` | Core / основные | `full` | Submit work for review | write |
 
 ## Projects
 
@@ -83,6 +85,7 @@
 | `daruma_project_move_workspace` | Enhancing / усиливающие | `full` | Move project to workspace | write |
 | `daruma_project_settings_get` | Enhancing / усиливающие | `full` | Get project settings | read |
 | `daruma_project_settings_update` | Enhancing / усиливающие | `full` | Update project settings | write |
+| `daruma_workspace_resume` | Core / основные | `full` | Resume project work | read |
 
 ## Admin
 

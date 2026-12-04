@@ -354,11 +354,31 @@ fn fresh_agent_id() -> String {
     AgentId::new().as_uuid().to_string()
 }
 
+#[derive(Debug)]
+pub(crate) struct HttpFailure {
+    pub status: reqwest::StatusCode,
+    pub body: String,
+}
+
+impl std::fmt::Display for HttpFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HTTP {}: {}", self.status, self.body)
+    }
+}
+
+impl HttpFailure {
+    pub(crate) fn definitive_client_error(&self) -> bool {
+        self.status.is_client_error() && self.status != reqwest::StatusCode::REQUEST_TIMEOUT
+    }
+}
+
+impl std::error::Error for HttpFailure {}
+
 async fn as_json(resp: reqwest::Response) -> anyhow::Result<Value> {
     let status = resp.status();
     let text = resp.text().await?;
     if !status.is_success() {
-        anyhow::bail!("HTTP {status}: {text}");
+        return Err(HttpFailure { status, body: text }.into());
     }
     if text.is_empty() {
         return Ok(Value::Null);

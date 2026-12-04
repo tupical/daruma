@@ -173,6 +173,12 @@ async fn check(state: &AppState, auth: &AuthContext, req: Request) -> Result<Req
             task(state, auth, body.task_id).await?;
             return Ok(req);
         }
+        ["tasks", id, "submit-review"] if req.method() == Method::POST => {
+            task(state, auth, parse_id(id.to_string(), "task")?).await?;
+            let (req, body) = read_body::<SubmitReview>(req).await?;
+            require_project_scope(auth, Some(body.project_id))?;
+            return Ok(req);
+        }
         ["tasks", id, "comments"] if req.method() == Method::POST => {
             let id = parse_id(id.to_string(), "task")?;
             task(state, auth, id).await?;

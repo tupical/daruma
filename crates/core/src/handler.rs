@@ -40,6 +40,43 @@ pub struct MaterializeKey {
     pub fingerprint: String,
 }
 
+/// The generation being handed off. Its project and status must still match at commit.
+pub struct ReviewClaim {
+    pub task: TaskId,
+    pub project: ProjectId,
+    pub generation: ClaimId,
+    pub agent: AgentId,
+}
+
+enum WriteGuard<'a> {
+    Materialize(&'a MaterializeKey),
+    Review(&'a ReviewClaim),
+}
+
+impl ReviewClaim {
+    async fn check<'e>(&self, conn: impl sqlx::SqliteExecutor<'e>) -> Result<()> {
+        let live: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM agent_claims c JOIN tasks t ON t.id=c.task_id
+             WHERE c.task_id=? AND t.project_id=? AND t.status='in_progress'
+             AND c.agent_id=? AND c.claim_id=? AND julianday(c.expires_at)>julianday('now'))",
+        )
+        .bind(self.task.to_string())
+        .bind(self.project.to_string())
+        .bind(self.agent.to_string())
+        .bind(self.generation.to_string())
+        .fetch_one(conn)
+        .await
+        .map_err(storage_error)?;
+        if !live {
+            return Err(CoreError::coded_conflict(
+                "claim_changed",
+                "Refresh task and claim before handoff",
+            ));
+        }
+        Ok(())
+    }
+}
+
 fn storage_error(e: sqlx::Error) -> CoreError {
     CoreError::storage(e.to_string())
 }
@@ -546,7 +583,7 @@ impl CommandHandler {
                 Some(agent),
                 is_admin,
                 session_evidence,
-                Some(key),
+                Some(WriteGuard::Materialize(key)),
             )
             .await;
         // Another handler may have committed between our receipt lookup and
@@ -559,6 +596,33 @@ impl CommandHandler {
         result
     }
 
+    pub async fn submit_claim_for_review(
+        &self,
+        claim: ReviewClaim,
+        actor: Actor,
+        summary: String,
+    ) -> Result<DispatchOutcome> {
+        let cmd = Command::SetStatus {
+            id: claim.task,
+            status: Status::InReview,
+            force: false,
+            override_reason: None,
+            comment: Some(daruma_domain::TransitionComment {
+                body: summary,
+                kind: Some(daruma_domain::CommentKind::Outcome),
+            }),
+        };
+        self.handle_with_run_owner(
+            cmd,
+            actor,
+            Some(claim.agent),
+            false,
+            false,
+            Some(WriteGuard::Review(&claim)),
+        )
+        .await
+    }
+
     async fn handle_with_run_owner(
         &self,
         mut cmd: Command,
@@ -566,8 +630,13 @@ impl CommandHandler {
         authenticated_agent_id: Option<AgentId>,
         is_admin: bool,
         session_evidence: bool,
-        key: Option<&MaterializeKey>,
+        guard: Option<WriteGuard<'_>>,
     ) -> Result<DispatchOutcome> {
+        let (key, review) = match guard {
+            Some(WriteGuard::Materialize(key)) => (Some(key), None),
+            Some(WriteGuard::Review(claim)) => (None, Some(claim)),
+            None => (None, None),
+        };
         // Evidence must be attributed to the authenticated principal, never to
         // a client-asserted actor: the payload actor is untrusted for
         // independence checks. The token-derived actor already carries the
@@ -618,6 +687,9 @@ impl CommandHandler {
         // ponytail: атомарность авто-parent держится на одном экземпляре handler; в облаке handler на запрос → гонка может дать два корня, дальше детерминированно выбирается ранний (created_at,id). Межпроцессный лок/UNIQUE — если это станет проблемой.
         // ponytail: то же для цепочки источников (ADR-0009): два handler-а могут одновременно связать один узел с разными upstream — проекция COALESCE оставит первую связь, а проигравший получит не ту цепочку без сигнала (warning/409 не будет). Лечится тем же межпроцессным локом.
         let _plan_run_guard = self.plan_run_lifecycle.lock().await;
+        if let Some(claim) = review {
+            claim.check(self.projects.pool()).await?;
+        }
         if let Some(key) = key {
             if let Some(outcome) = key.lookup(self.projects.pool()).await? {
                 return Ok(outcome);
@@ -790,6 +862,9 @@ impl CommandHandler {
         events.extend(derived);
         self.append_plan_reconciliations(&mut events).await?;
         if events.is_empty() {
+            if review.is_some() {
+                return Err(CoreError::conflict("review transition changed"));
+            }
             return Ok(DispatchOutcome {
                 events: vec![],
                 warnings: vec![],
@@ -940,12 +1015,15 @@ impl CommandHandler {
             )
         });
 
-        if materialising || adding_dependencies {
+        if materialising || adding_dependencies || review.is_some() {
             let pool = self.projects.pool();
             let mut tx = pool
                 .begin_with("BEGIN IMMEDIATE")
                 .await
                 .map_err(storage_error)?;
+            if let Some(claim) = review {
+                claim.check(&mut *tx).await?;
+            }
             if let Some(key) = key {
                 if let Some(outcome) = key.lookup(&mut *tx).await? {
                     return Ok(outcome);
@@ -1016,6 +1094,7 @@ impl CommandHandler {
                     Event::EvidenceRecorded { evidence } => {
                         EvidenceRepo::insert_on(&mut *tx, evidence).await?
                     }
+                    Event::TaskStatusChanged { .. } if review.is_some() => {}
                     Event::SourceUpserted { .. }
                     | Event::PlanSourceSet { .. }
                     | Event::PlanCreated { .. }

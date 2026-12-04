@@ -31,6 +31,55 @@ Like every failed tool call, both come back as a tool result
 a JSON-RPC error, so the model sees the message. JSON-RPC errors are reserved
 for protocol failures (unknown method, `tools/call` without `name`).
 
+## Typed workflow calls
+
+Select `full` for the following operations. Each takes an explicit project UUID.
+The default profile keeps the direct tools for clients with smaller context budgets.
+
+| Tool | Inputs and verified result |
+| --- | --- |
+| `daruma_workspace_resume` | `project_id` returns the first summary pages of active plans and tasks. The reads use the caller's token. Continue each page with the corresponding list tool and its cursor. |
+| `daruma_plan_upsert` | Supply `client_command_id`, `project_id`, and nonempty `tasks` with unique local keys and titles. Use `title` for creation or `plan_id` to append. A verified result includes the plan ID, key-to-task ID map, and server warnings after reading the graph. |
+| `daruma_task_finish` | Supply `task_id`, `project_id`, the live `claim_id`, and an outcome `summary`. The authorized claim holder moves the task from in_progress to in_review. The status and comment commit together. A fresh task read confirms the status. The reviewer and run owner handle subsequent decisions. |
+
+For example, submit this to `daruma_plan_upsert` with fresh UUIDs for the command
+and the actual project. Each dependency names a key in the submitted batch.
+
+```json
+{
+  "client_command_id": "00000000-0000-4000-8000-000000000001",
+  "project_id": "00000000-0000-4000-8000-000000000002",
+  "title": "Publish the release",
+  "source": "issue:release-12",
+  "tasks": [
+    {"key": "check", "title": "Verify the package"},
+    {"key": "publish", "title": "Publish the package", "depends_on": ["check"]}
+  ]
+}
+```
+
+The server evaluates the source URI under the project's intake policy. A
+`needs_choice` result carries its authorized candidates. Ask for a decision,
+reuse a plan with `plan_id`, or explicitly create a new one with `separate: true`.
+For richer source chains, git context, or additional task fields use
+`daruma_plan_materialize`. For missing inputs, read `missing_fields` and
+`allowed_next_actions`. After a lost upsert response, replay identical inputs
+and command UUID within the seven-day receipt window. Upsert returns a tool
+error if validation or reading the target plan fails before submission.
+It returns `unconfirmed` when submission or graph readback leaves the result
+uncertain. Explicit JSON `null` counts as missing for required inputs and
+uses the default for optional upsert fields. After an uncertain finish,
+inspect the task and its comments before acting.
+
+Two proposed operations require additional server contracts. A guarded
+`task_start` requires a durable assignment revision and a compare-and-set
+that rejects every live holder, including the same principal. The direct
+`daruma_plan_drain_next` checks readiness and supports an expected task,
+but permits same-agent refreshes. It remains available under its own semantics.
+A `critique_respond` write requires a scoped finding revision, authenticated
+author and immutable dispute history. The current audit acknowledgement
+records a disposition and cannot represent that response.
+
 ## Migration
 
 Before 0.3 the entire catalogue was always advertised. If your client

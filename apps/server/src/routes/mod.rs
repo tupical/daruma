@@ -167,6 +167,7 @@ fn authed_routes(state: AppState, auth_layer: AuthLayer) -> Router {
     Router::new()
         .route("/tasks", get(list_tasks))
         .route("/tasks/{id}", get(get_task))
+        .route("/tasks/{id}/submit-review", post(submit_review))
         .route("/search", get(search))
         .route("/projects", get(list_projects))
         .route("/projects/{id}", axum::routing::delete(delete_project))
@@ -857,6 +858,46 @@ async fn get_task(
         .await
         .map_err(ApiError::from)?;
     Ok(Json(response))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SubmitReview {
+    project_id: ProjectId,
+    claim_id: daruma_shared::ClaimId,
+    summary: String,
+}
+
+async fn submit_review(
+    auth: axum::Extension<AuthContext>,
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<SubmitReview>,
+) -> Result<impl IntoResponse, ApiError> {
+    for cap in [
+        Capability::TaskRead,
+        Capability::TaskWrite,
+        Capability::CommentWrite,
+    ] {
+        auth.require(cap).map_err(ApiError::from_missing_cap)?;
+    }
+    require_project_scope(&auth, Some(body.project_id))?;
+    let task = parse_id(&id, "task id")?;
+    let claim = daruma_core::handler::ReviewClaim {
+        task,
+        project: body.project_id,
+        generation: body.claim_id,
+        agent: auth.agent_id,
+    };
+    let outcome = state
+        .commands
+        .handler()
+        .submit_claim_for_review(claim, actor_from(&auth, None), body.summary)
+        .await
+        .map_err(ApiError::from)?;
+    Ok(Json(
+        json!({"task_id":task,"status":"in_review","warnings":outcome.warnings}),
+    ))
 }
 
 /// What a viewer may learn about the chat holding a claim. Only the session
