@@ -553,6 +553,7 @@ dependencies = [
  "clap",
  "comfy-table",
  "daruma-mcp",
+ "daruma-shared",
  "reqwest",
  "serde",
  "serde_json",

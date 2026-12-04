@@ -38,6 +38,15 @@ pub struct FindingFilter {
     pub status: Option<FindingStatus>,
 }
 
+/// Structured acceptance tracked for task row `t` by the audit and critique readers.
+pub const TASK_WITHOUT_ACCEPTANCE: &str = "NOT EXISTS (
+    SELECT 1 FROM evidence e WHERE e.scope_kind='task' AND e.scope_id=t.id
+    AND e.kind='acceptance_criteria_defined' AND e.superseded_by IS NULL
+) AND NOT EXISTS (
+    SELECT 1 FROM work_units w WHERE w.task_id=t.id
+    AND w.acceptance_json NOT IN ('', '[]', 'null')
+)";
+
 pub struct AuditFindingRepo {
     pub(super) pool: SqlitePool,
 }

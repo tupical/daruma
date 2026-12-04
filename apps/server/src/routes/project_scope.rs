@@ -172,7 +172,7 @@ async fn check(state: &AppState, auth: &AuthContext, req: Request) -> Result<Req
             }
             return Ok(req);
         }
-        ["plans", id, "status" | "archive"] if req.method() == Method::POST => {
+        ["plans", id, "status" | "archive" | "critique"] if req.method() == Method::POST => {
             plan(state, auth, parse_id(id.to_string(), "plan")?).await?
         }
         ["claims", _, id] if req.method() == Method::DELETE => {

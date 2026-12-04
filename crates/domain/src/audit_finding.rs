@@ -261,3 +261,56 @@ mod tests {
         assert_eq!(back, f);
     }
 }
+
+/// Project audit settings for the advisory producer. Empty lenses silence it.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CritiquePolicy {
+    pub lenses: Option<Vec<String>>,
+    #[serde(default)]
+    pub no_code: bool,
+}
+
+impl CritiquePolicy {
+    pub fn parse(mut value: serde_json::Value) -> Result<Self, String> {
+        if value.is_null() {
+            return Ok(Self::default());
+        }
+        if let Some(fields) = value.as_object_mut() {
+            if fields
+                .get("no_code")
+                .is_some_and(serde_json::Value::is_null)
+            {
+                fields.remove("no_code");
+            }
+        }
+        let policy: Self = serde_json::from_value(value).map_err(|e| e.to_string())?;
+        if policy.lenses.iter().flatten().any(|s| {
+            !matches!(
+                s.as_str(),
+                "env" | "reuse" | "decomposition" | "resilience" | "verification" | "security"
+            )
+        }) {
+            return Err("unknown critique lens".into());
+        }
+        Ok(policy)
+    }
+}
+
+#[cfg(test)]
+mod critique_policy_tests {
+    use super::CritiquePolicy;
+    use serde_json::json;
+
+    #[test]
+    fn nulls_use_defaults_without_overriding_other_settings() {
+        for value in [json!(null), json!({"no_code": null, "lenses": null})] {
+            let policy = CritiquePolicy::parse(value).unwrap();
+            assert!(!policy.no_code);
+            assert!(policy.lenses.is_none());
+        }
+        let policy = CritiquePolicy::parse(json!({"no_code":null,"lenses":[]})).unwrap();
+        assert_eq!(policy.lenses, Some(vec![]));
+        assert!(CritiquePolicy::parse(json!({"no_code":"false"})).is_err());
+    }
+}

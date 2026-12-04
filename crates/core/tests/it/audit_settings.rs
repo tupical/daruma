@@ -139,3 +139,17 @@ async fn audit_non_object_and_validator_errors_are_rejected() {
         Some(json!({"usage_p95_bytes": 32768}))
     );
 }
+
+#[tokio::test]
+async fn standalone_rejects_invalid_critique_before_persisting_settings() {
+    let (handler, settings, project) = stack(None).await;
+    let err = handler
+        .handle(
+            set_audit(project, Some(Some(json!({"critique":{"lenses":["typo"]}})))),
+            Actor::user(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CoreError::Validation(_)), "{err}");
+    assert!(settings.audit(project).await.unwrap().is_none());
+}

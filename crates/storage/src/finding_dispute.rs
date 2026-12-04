@@ -35,6 +35,20 @@ impl AuditFindingRepo {
         actor: &ActorRef,
         principal: AgentId,
     ) -> Result<AuditFindingId> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await.map_err(db)?;
+        let (id, _) = Self::raise_critique_on(&mut tx, f, expected, lens, actor, principal).await?;
+        tx.commit().await.map_err(db)?;
+        Ok(id)
+    }
+
+    pub async fn raise_critique_on(
+        tx: &mut SqliteConnection,
+        f: &NewFinding,
+        expected: &str,
+        lens: &str,
+        actor: &ActorRef,
+        principal: AgentId,
+    ) -> Result<(AuditFindingId, bool)> {
         if principal.as_uuid().is_nil() || expected.trim().is_empty() {
             return Err(CoreError::validation(
                 "principal and plan_revision required",
@@ -52,7 +66,6 @@ impl AuditFindingRepo {
                 "lens_key, check_key and title required",
             ));
         }
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await.map_err(db)?;
 
         let task = f.entity.task_id.map(|v| v.to_string());
         let artifact = f.entity.artifact_id.map(|v| v.to_string());
@@ -78,7 +91,7 @@ impl AuditFindingRepo {
         if !valid {
             return Err(CoreError::validation("invalid critique entity scope"));
         }
-        if plan_revision(&mut tx, plan).await? != expected {
+        if plan_revision(&mut *tx, plan).await? != expected {
             return Err(CoreError::conflict("stale plan revision"));
         }
         let id = AuditFindingId::new();
@@ -117,9 +130,10 @@ impl AuditFindingRepo {
                 .bind(now)
                 .execute(&mut *tx).await.map_err(db)?;
         }
-        tx.commit().await.map_err(db)?;
+        let created = stored == id.to_string();
         stored
             .parse()
+            .map(|id| (id, created))
             .map_err(|_| CoreError::storage("invalid stored finding ID"))
     }
 

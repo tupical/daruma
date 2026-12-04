@@ -25,6 +25,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use tracing_subscriber::EnvFilter;
 
+mod critique;
 mod format;
 
 /// Top-level CLI entry-point.
@@ -54,6 +55,14 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Cmd {
+    /// Review a plan; only --code-root authorises a local Git observation.
+    Critique {
+        plan: daruma_shared::PlanId,
+        #[arg(long, conflicts_with = "no_code")]
+        code_root: Option<PathBuf>,
+        #[arg(long)]
+        no_code: bool,
+    },
     /// Configure daruma integrations.
     Install {
         /// Print an MCP config snippet instead of writing files.
@@ -247,6 +256,11 @@ async fn main() -> anyhow::Result<()> {
     match cli.cmd.expect("None subcommand handled above") {
         Cmd::Install { .. } => unreachable!("install exits before HTTP client setup"), // all fields covered by `..`
         Cmd::Mcp { .. } => unreachable!("mcp exits before HTTP client setup"),
+        Cmd::Critique {
+            plan,
+            code_root,
+            no_code,
+        } => critique::run(&client, plan, code_root, no_code).await,
         Cmd::Next { project_id } => cmd_next(&client, project_id, cli.json).await,
         Cmd::Show { id } => cmd_show(&client, &id, cli.json).await,
         Cmd::Done { id } => cmd_done(&client, &id, cli.json).await,

@@ -2781,6 +2781,10 @@ impl CommandHandler {
                             "audit settings must be a JSON object or null",
                         ));
                     }
+                    if let Some(critique) = value.get("critique") {
+                        daruma_domain::audit_finding::CritiquePolicy::parse(critique.clone())
+                            .map_err(CoreError::validation)?;
+                    }
                     if let Some(validate) = &self.audit_settings_validator {
                         validate(value)
                             .map_err(|e| CoreError::validation(format!("audit settings: {e}")))?;

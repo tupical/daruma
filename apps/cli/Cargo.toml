@@ -10,6 +10,7 @@ name = "daruma"
 path = "src/main.rs"
 
 [dependencies]
+daruma-shared = { workspace = true }
 daruma-mcp = { workspace = true }
 
 tokio       = { workspace = true }

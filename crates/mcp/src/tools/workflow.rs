@@ -149,9 +149,15 @@ pub(super) async fn upsert(client: &ApiClient, args: Value) -> Result<Value> {
     let command =
         json!({"client_command_id":input.client_command_id,"plan":plan,"tasks":input.tasks});
     match dispatch_tool(client, "daruma_plan_materialize", command).await {
-        Ok(result) => Ok(json!({"outcome":"verified","plan_id":result["plan_id"],
+        Ok(result) => {
+            let mut receipt = json!({"outcome":"verified","plan_id":result["plan_id"],
             "task_ids_by_key":result["task_ids_by_key"],"warnings":result["warnings"],
-            "missing_fields":[],"allowed_next_actions":["daruma_plan_get"]})),
+            "missing_fields":[],"allowed_next_actions":["daruma_plan_get"]});
+            if let Some(report) = result.get("critique") {
+                receipt["critique"] = report.clone();
+            }
+            Ok(receipt)
+        }
         Err(error) => {
             let Some(write) = error.downcast_ref::<super::MaterializeWriteError>() else {
                 return Err(error);

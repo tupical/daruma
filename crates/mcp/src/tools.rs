@@ -1304,6 +1304,7 @@ fn is_result_key(key: &str) -> bool {
                 | "code"
                 | "message"
                 | "truncation"
+                | "critique"
         )
 }
 
@@ -1434,6 +1435,23 @@ pub async fn call_tool(client: &ApiClient, name: &str, arguments: Value) -> anyh
     }
     let result = strip_request_echo(result, &args);
     Ok(attach_lifecycle_hint(client, name, &args, result).await)
+}
+
+/// A failed or unavailable advisory must not change a successful mutation receipt.
+async fn attach_critique(client: &ApiClient, plan: &str, result: &mut Value) {
+    let Ok(plan) = plan.parse::<daruma_shared::PlanId>() else {
+        return;
+    };
+    let path = format!("/v1/plans/{plan}/critique");
+    let request = client.post_json(&path, json!({}));
+    if let Ok(Ok(report)) = tokio::time::timeout(std::time::Duration::from_secs(2), request).await {
+        if report["findings"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty())
+        {
+            result["critique"] = report;
+        }
+    }
 }
 
 /// Declarative lifecycle hint on task mutations: `task` — the task's state
@@ -1939,6 +1957,9 @@ async fn dispatch_tool(client: &ApiClient, name: &str, arguments: Value) -> anyh
                 result["plan_id"] = json!(plan_id);
                 result["task_ids"] = json!(task_ids);
             }
+            if let Some(id) = materialized_ids(&result, &args).0 {
+                attach_critique(client, &id, &mut result).await;
+            }
             match claim {
                 Some(claim) => Ok(claim_after_materialize(client, &args, &claim, result).await),
                 None => Ok(result),
@@ -2343,11 +2364,13 @@ async fn dispatch_tool(client: &ApiClient, name: &str, arguments: Value) -> anyh
                 .get("patch")
                 .cloned()
                 .ok_or_else(|| anyhow::anyhow!("`patch` (object) is required"))?;
-            client
+            let mut result = client
                 .post_command(
                     json!({"type":"amend_plan_task","plan_id": plan_id,"task_id": task_id,"patch": patch}),
                 )
-                .await
+                .await?;
+            attach_critique(client, &plan_id, &mut result).await;
+            Ok(result)
         }
         "daruma_move_project" => {
             let id = resolve_task_id(&args, "id")?;
@@ -7116,6 +7139,15 @@ mod tests {
             projected["data"]["payload"]["to"], "in_progress",
             "short enum-like strings are never echo — the transition target must stay: {projected}"
         );
+    }
+
+    #[test]
+    fn projection_preserves_critique_when_findings_overlap_request_arguments() {
+        let findings = json!([{"lens": "reuse", "title": "Review shared implementation"}]);
+        let args = json!({"findings": findings, "mode": "unknown"});
+        let report = json!({"findings": findings, "test_execution": "unknown"});
+        let projected = strip_request_echo(json!({"critique": report}), args.as_object().unwrap());
+        assert_eq!(projected["critique"], report);
     }
 
     #[test]

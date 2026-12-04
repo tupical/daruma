@@ -13,6 +13,7 @@
 //! The bearer middleware lives in `middleware/auth.rs`. WS auth uses the
 //! `Sec-WebSocket-Protocol` subprotocol — implemented in W2.3.
 
+mod critique;
 pub mod downloads;
 pub mod pairing;
 mod project_scope;
@@ -299,6 +300,7 @@ fn authed_routes(state: AppState, auth_layer: AuthLayer) -> Router {
         .route("/plans/{id}/next-task", get(get_next_task))
         .route("/plans/{id}/drain-next", post(drain_next_task))
         .route("/plans/{id}/progress", get(get_plan_progress))
+        .route("/plans/{id}/critique", post(critique::run))
         .route("/plans/{id}/graph", get(get_plan_graph))
         .route("/plans/{id}/fanout", get(get_plan_fanout))
         .route("/plans/{id}/runs", get(list_plan_runs))
