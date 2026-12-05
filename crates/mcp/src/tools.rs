@@ -251,7 +251,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         tool(
             "daruma_plan_materialize",
             "Materialize plan with tasks",
-            "Only task intake: atomically create a plan and tasks inheriting project, source and git context. Set plan.source ({ref: URI} or {label: chat}) and git_context.branch. To extend a plan pass plan.id without title. On plan_choice_required use plan.id for the same subject, else plan.separate.",
+            "Atomic intake. Tasks inherit project, source and git context. Set plan.source.ref (URI) or plan.source.label, and plan.git_context.branch. On plan_choice_required use plan.id for the same subject, else plan.separate.",
             schema_plan_materialize(),
             Dom::Plans, D, C, Ann::Write,
         ),
@@ -1587,6 +1587,28 @@ fn result_task_id(result: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
+fn materialize_claim_body(claim: &Value) -> anyhow::Result<Value> {
+    anyhow::ensure!(claim.is_object(), "`claim` must be an object");
+    let mut body = json!({});
+    if !claim["ttl_secs"].is_null() {
+        body["claim_ttl_secs"] = json!(serde_json::from_value::<u32>(claim["ttl_secs"].clone())
+            .map_err(|_| anyhow::anyhow!("`claim.ttl_secs` must be an unsigned 32-bit integer"))?);
+    }
+    if !claim["run_id"].is_null() {
+        body["run_id"] = json!(claim["run_id"]
+            .as_str()
+            .and_then(|s| s.parse::<daruma_shared::RunId>().ok())
+            .ok_or_else(|| anyhow::anyhow!("`claim.run_id` must be a run ID"))?);
+    }
+    if !claim["session_id"].is_null() {
+        body["session_id"] = json!(claim["session_id"]
+            .as_str()
+            .and_then(|s| s.trim().parse::<daruma_shared::AgentSessionId>().ok())
+            .ok_or_else(|| anyhow::anyhow!("`claim.session_id` must be a session ID"))?);
+    }
+    Ok(body)
+}
+
 /// `daruma_plan_materialize` with `claim`: the plan is created first, then the
 /// same call drains the plan's next ready task (`POST /v1/plans/{id}/drain-next`)
 /// under the caller's TTL/run. Two steps, not one transaction: a failed or
@@ -1599,7 +1621,7 @@ fn result_task_id(result: &Value) -> Option<String> {
 async fn claim_after_materialize(
     client: &ApiClient,
     args: &Map<String, Value>,
-    claim: &Value,
+    body: Value,
     mut result: Value,
 ) -> Value {
     if result.get("success").and_then(Value::as_bool) == Some(false) {
@@ -1610,21 +1632,8 @@ async fn claim_after_materialize(
         result["claim"] = json!({"outcome": "not_claimed", "reason": "no_plan_id"});
         return result;
     };
-    let mut body = json!({});
-    if let Some(ttl) = claim.get("ttl_secs").and_then(Value::as_u64) {
-        body["claim_ttl_secs"] = json!(ttl);
-    }
-    if let Some(run_id) = claim.get("run_id").and_then(Value::as_str) {
-        body["run_id"] = json!(run_id);
-    }
     let not_claimed =
         |reason: String| json!({"outcome": "not_claimed", "reason": reason, "plan_id": plan_id});
-    if let Some(claim) = claim.as_object() {
-        if let Err(err) = forward_claim_session(claim, &mut body) {
-            result["claim"] = not_claimed(err.to_string());
-            return result;
-        }
-    }
     result["claim"] = match client
         .post_json(&format!("/v1/plans/{plan_id}/drain-next"), body)
         .await
@@ -1774,13 +1783,13 @@ async fn verify_materialized_graph<'a>(
 /// through; wrong shapes fail before any request. The trigger text goes in
 /// `source_brief`.
 fn apply_plan_source(args: &Map<String, Value>, plan: &mut Value) -> anyhow::Result<()> {
-    if let Some(source) = args.get("source") {
+    if let Some(source) = args.get("source").filter(|v| !v.is_null()) {
         if !source.is_object() {
             return Err(anyhow::anyhow!("`source` must be an object"));
         }
         plan["source"] = source.clone();
     }
-    if let Some(git_context) = args.get("git_context") {
+    if let Some(git_context) = args.get("git_context").filter(|v| !v.is_null()) {
         if !git_context.is_object() {
             return Err(anyhow::anyhow!("`git_context` must be an object"));
         }
@@ -1788,6 +1797,12 @@ fn apply_plan_source(args: &Map<String, Value>, plan: &mut Value) -> anyhow::Res
     }
     Ok(())
 }
+
+// Keep examples independent of caller data. IDs are placeholders, never guessed.
+const MATERIALIZE_RETRY: &str = r#"Use the real request and replace the IDs. Create (source follows project policy):
+{"plan":{"project_id":"<project_id>","title":"Review documentation","source":{"label":"Documentation review request"}},"tasks":[{"title":"Review the guide"}]}
+Append to the same plan:
+{"plan":{"id":"<plan_id>"},"tasks":[{"title":"Check the examples"}]}"#;
 
 // Only command submission and its subsequent readback can leave a write unconfirmed.
 #[derive(Debug)]
@@ -1817,16 +1832,38 @@ async fn dispatch_tool(client: &ApiClient, name: &str, arguments: Value) -> anyh
                 .get("client_command_id")
                 .map(|v| serde_json::from_value::<uuid::Uuid>(v.clone()))
                 .transpose()?;
-            if key.is_some() && args.get("claim").is_some_and(|v| !v.is_null()) {
+            let claim = args
+                .get("claim")
+                .filter(|v| !v.is_null())
+                .map(materialize_claim_body)
+                .transpose()
+                .map_err(|err| anyhow::anyhow!("{err}. {MATERIALIZE_RETRY}"))?;
+            if key.is_some() && claim.is_some() {
                 anyhow::bail!("client_command_id cannot be combined with claim");
+            }
+            let plan_args = args
+                .get("plan")
+                .and_then(Value::as_object)
+                .ok_or_else(|| anyhow::anyhow!("`plan` must be an object. {MATERIALIZE_RETRY}"))?;
+            if let Some(id) = plan_args.get("id").filter(|v| !v.is_null()) {
+                anyhow::ensure!(
+                    id.as_str().is_some_and(|s| !s.trim().is_empty()),
+                    "`plan.id` must be a non-empty string. {MATERIALIZE_RETRY}"
+                );
             }
             let tasks = args
                 .get("tasks")
                 .and_then(|v| v.as_array())
                 .filter(|a| !a.is_empty())
                 .ok_or_else(|| {
-                    anyhow::anyhow!("`tasks` (non-empty array of {{title, ...}}) is required")
+                    anyhow::anyhow!("`tasks` must be a non-empty array. {MATERIALIZE_RETRY}")
                 })?;
+            for (index, task) in tasks.iter().enumerate() {
+                anyhow::ensure!(
+                    task.get("title").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()),
+                    "`tasks[{index}]` must be an object with a non-empty string title. {MATERIALIZE_RETRY}"
+                );
+            }
             let graph = tasks.iter().any(|t| {
                 t.get("key").is_some_and(|v| !v.is_null())
                     || ["depends_on", "blocks"].iter().any(|k| {
@@ -1842,11 +1879,6 @@ async fn dispatch_tool(client: &ApiClient, name: &str, arguments: Value) -> anyh
                     "every graph task needs a non-empty key"
                 );
             }
-            let plan_args = args
-                .get("plan")
-                .and_then(|v| v.as_object())
-                .ok_or_else(|| anyhow::anyhow!("`plan` (object with `title`) is required"))?
-                .clone();
             let title = plan_args
                 .get("title")
                 .and_then(|v| v.as_str())
@@ -1889,7 +1921,7 @@ async fn dispatch_tool(client: &ApiClient, name: &str, arguments: Value) -> anyh
                 }
                 None => {
                     let title = title
-                        .ok_or_else(|| anyhow::anyhow!("`plan.title` is required"))?
+                        .ok_or_else(|| anyhow::anyhow!("`plan.title` is required to create (non-empty string), or provide `plan.id` to append. {MATERIALIZE_RETRY}"))?
                         .to_string();
                     // NewPlan.project_id is mandatory: take it from the plan
                     // object or resolve the repo-scoped default project (same
@@ -1926,7 +1958,8 @@ async fn dispatch_tool(client: &ApiClient, name: &str, arguments: Value) -> anyh
             if plan_args.get("separate").and_then(Value::as_bool) == Some(true) {
                 plan["separate"] = json!(true);
             }
-            apply_plan_source(&plan_args, &mut plan)?;
+            apply_plan_source(plan_args, &mut plan)
+                .map_err(|err| anyhow::anyhow!("{err}. {MATERIALIZE_RETRY}"))?;
             let mut command = json!({
                 "type": "materialize_plan",
                 "plan": plan,
@@ -1935,7 +1968,6 @@ async fn dispatch_tool(client: &ApiClient, name: &str, arguments: Value) -> anyh
             if let Some((id, _)) = existing_plan {
                 command["plan_id"] = json!(id);
             }
-            let claim = args.get("claim").filter(|claim| !claim.is_null()).cloned();
             let mut result = client
                 .post_command_with_id(command, key)
                 .await
@@ -1967,7 +1999,7 @@ async fn dispatch_tool(client: &ApiClient, name: &str, arguments: Value) -> anyh
                 attach_critique(client, &id, key, &mut result).await;
             }
             match claim {
-                Some(claim) => Ok(claim_after_materialize(client, &args, &claim, result).await),
+                Some(claim) => Ok(claim_after_materialize(client, &args, claim, result).await),
                 None => Ok(result),
             }
         }
@@ -4180,24 +4212,36 @@ fn schema_with_plan_id() -> Value {
 }
 
 fn schema_plan_materialize() -> Value {
+    let source_fields = json!({
+        "ref":{"type":"string"}, "label":{"type":"string"},
+        "occurred_at":{"type":"string"}, "note":{"type":"string"}
+    });
+    let mut source = json!({"type":"object","properties":source_fields});
+    source["properties"]["upstream"] = json!({
+        "type":"array","items":{"type":"object","properties":source_fields},"description":"Nearest first."
+    });
     json!({
         "type":"object",
         "properties": {
             "client_command_id": {"type":"string","format":"uuid","description":"Replay for 7 days. Incompatible with claim."},
             "plan": {
                 "type":"object",
+                "description":"Create with title or append by id.",
                 "properties": {
-                    "id": {"type":"string","description":"Existing plan to append to (follow-ups of its issue/branch): completed reopens, abandoned/archived refuse."},
+                    "id": {"type":"string","description":"Append to this plan. Completed reopens; abandoned/archived refuse."},
                     "separate": {"type":"boolean","description":"New plan beside `plan_choice_required` candidates."},
-                    "title": {"type":"string","description":"Required unless `id` is given."},
+                    "title": {"type":"string","description":"Required to create."},
                     "description": {"type":"string"},
                     "goal": {"type":"string"},
                     "success_criteria": {"type":"array","items":{"type":"string"}},
                     "parent_plan_id": {"type":"string"},
-                    "source_brief": {"type":"string","description":"Free-text brief (trigger) that produced this plan, e.g. the prompt; not updatable."},
-                    "source": {"type":"object","description":"{ref: URI, label, occurred_at, note, upstream: [nodes, nearest first]}"},
-                    "git_context": {"type":"object","description":"{repo, branch, head_sha, mr_url}"},
-                    "project_id": {"type":"string","description":"Project; omit to infer from the repo."}
+                    "source_brief": {"type":"string","description":"Original request or trigger; immutable."},
+                    "source": source,
+                    "git_context": {"type":"object","properties":{
+                        "repo":{"type":"string"}, "branch":{"type":"string"},
+                        "head_sha":{"type":"string"}, "mr_url":{"type":"string"}
+                    }},
+                    "project_id": {"type":"string","description":"Repo default."}
                 }
             },
             "tasks": {
@@ -4209,19 +4253,22 @@ fn schema_plan_materialize() -> Value {
                         "title": {"type":"string"},
                         "description": {"type":"string"},
                         "priority": {"type":"string","enum":["p0","p1","p2","p3"]},
-                        "due_at": {"type":"string","description":"RFC3339 timestamp."},
-                        "key": {"type":"string","description":"Local name; required on every graph task."},
-                        "depends_on": {"type":"array","items":{"type":"string"},"description":"Prerequisite keys in this plan."},
-                        "blocks": {"type":"array","items":{"type":"string"},"description":"Blocked task keys; writes global blocks relations."},
+                        "due_at": {"type":"string","description":"RFC3339."},
+                        "key": {"type":"string","description":"Required on every graph task."},
+                        "depends_on": {"type":"array","items":{"type":"string"},"description":"Prerequisite keys."},
+                        "blocks": {"type":"array","items":{"type":"string"},"description":"Blocked keys (global relations)."},
                         "acceptance_criteria": {"type":"array","items":{"type":"string"}},
-                        "external_key": {"type":"string","description":"Workspace-unique idempotency key: a repeat reuses the task, appends the new context as a comment, and attaches it to this plan."}
+                        "external_key": {"type":"string","description":"Workspace key; repeats attach the existing task and comment."}
                     },
                     "required":["title"]
                 }
             },
             "claim": {
                 "type":"object",
-                "description":"{ttl_secs, run_id, session_id}: also claim the next ready task, not atomically; see `claim.outcome`."
+                "properties":{
+                    "ttl_secs":{"type":"integer"}, "run_id":{"type":"string"}, "session_id":{"type":"string"}
+                },
+                "description":"Claim next after write; see claim.outcome."
             },
             "scope": {
                 "type":"string",
@@ -4229,7 +4276,7 @@ fn schema_plan_materialize() -> Value {
             },
             "project_scope": {
                 "type":"string",
-                "description":"Repo scope (alias-safe)"
+                "description":"Repo scope alias"
             },
             "remote_url": {"type":"string"},
             "scope_path": {

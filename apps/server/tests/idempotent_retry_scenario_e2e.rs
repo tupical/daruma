@@ -208,6 +208,125 @@ async fn corporate_game_retry_burst_executes_once() {
 }
 
 #[tokio::test]
+async fn materialize_shape_errors_show_working_create_and_append_arguments() {
+    let app = TestAppBuilder::default().build().await;
+    let addr = spawn_server(&app).await;
+    let agent = ApiClient::new(format!("http://{addr}"), app.admin_token.clone());
+    let project = call_tool(&agent, "daruma_project_create", json!({"title":"Recovery"})).await;
+    let name = "daruma_plan_materialize";
+    let private_scope = "/tmp/private-repo";
+    let before: i64 = sqlx::query_scalar("SELECT count(*) FROM events")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    let mut examples = Vec::new();
+    for (args, field) in [
+        (json!({"plan":null,"plan_dummy":null}), "`plan`"),
+        (json!({"plan":null}), "`plan`"),
+        (json!({"plan":null,"scope_path":private_scope}), "`plan`"),
+        (json!({"plan":null}), "`plan`"),
+        (
+            json!({"plan":null,"scope_path":private_scope,"tasks":[null]}),
+            "`plan`",
+        ),
+        (json!({"tasks":[{"title":"T"}]}), "`plan`"),
+        (json!({"plan":"private input","tasks":[]}), "`plan`"),
+        (
+            json!({"plan":{"id":12,"title":"T"},"tasks":[{"title":"T"}]}),
+            "`plan.id`",
+        ),
+        (
+            json!({"plan":{},"tasks":[{"title":"T"}]}),
+            "`plan.title` is required to create (non-empty string), or provide `plan.id` to append",
+        ),
+        (
+            json!({"plan":{"title":null,"id":null},"tasks":[{"title":"T"}]}),
+            "`plan.title` is required to create (non-empty string), or provide `plan.id` to append",
+        ),
+        (
+            json!({"plan":{"project_id":project["project_id"],"title":"P"},"tasks":[{"title":"T"}],"claim":false}),
+            "`claim`",
+        ),
+        (
+            json!({"plan":{"project_id":project["project_id"],"title":"P"},"tasks":[{"title":"T"}],"claim":{"session_id":"private input"}}),
+            "`claim.session_id`",
+        ),
+        (
+            json!({"plan":{"project_id":project["project_id"],"title":"P"},"tasks":[{"title":"T"}],"claim":{"run_id":false}}),
+            "`claim.run_id`",
+        ),
+        (
+            json!({"plan":{"project_id":project["project_id"],"title":"P"},"tasks":[{"title":"T"}],"claim":{"ttl_secs":-1}}),
+            "`claim.ttl_secs`",
+        ),
+        (
+            json!({"plan":{"title":false},"tasks":[{"title":"T"}]}),
+            "`plan.title`",
+        ),
+        (json!({"plan":{"title":"P"}}), "`tasks`"),
+        (json!({"plan":{"title":"P"},"tasks":null}), "`tasks`"),
+        (json!({"plan":{"title":"P"},"tasks":{}}), "`tasks`"),
+        (json!({"plan":{"title":"P"},"tasks":[]}), "`tasks`"),
+        (json!({"plan":{"title":"P"},"tasks":[null]}), "`tasks[0]`"),
+        (
+            json!({"plan":{"title":"P"},"tasks":[{"title":12}]}),
+            "`tasks[0]`",
+        ),
+        (json!({"plan":{"title":"P"},"tasks":[{}]}), "`tasks[0]`"),
+    ] {
+        let result = dispatch(&agent, name, args).await;
+        assert_eq!(result["isError"], true);
+        let error = result["content"][0]["text"].as_str().unwrap();
+        assert!(error.contains(field), "{error}");
+        assert!(!error.contains(private_scope) && !error.contains("private input"));
+        let pair: Vec<Value> = error
+            .lines()
+            .filter(|line| line.starts_with('{'))
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(pair.len(), 2, "{error}");
+        if examples.is_empty() {
+            examples = pair;
+        } else {
+            assert_eq!(examples, pair);
+        }
+    }
+    let after: i64 = sqlx::query_scalar("SELECT count(*) FROM events")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(before, after);
+    let mut create = examples.remove(0);
+    assert_eq!(create["plan"]["project_id"], "<project_id>");
+    create["plan"]["project_id"] = project["project_id"].clone();
+    for field in ["id", "source", "git_context"] {
+        create["plan"][field] = Value::Null;
+    }
+    create["claim"] = Value::Null;
+    let first = call_tool(&agent, name, create).await;
+    assert!(first.get("claim").is_none());
+    let mut append = examples.remove(0);
+    assert_eq!(append["plan"]["id"], "<plan_id>");
+    append["plan"]["id"] = first["plan_id"].clone();
+    append["plan"]["title"] = Value::Null;
+    let second = call_tool(&agent, name, append).await;
+    assert_eq!(first["task_ids"].as_array().unwrap().len(), 1);
+    assert_eq!(second["task_ids"].as_array().unwrap().len(), 1);
+    assert_ne!(first["task_ids"], second["task_ids"]);
+    let readback = call_tool(
+        &agent,
+        "daruma_plan_get",
+        json!({"id":first["plan_id"], "view":"tasks"}),
+    )
+    .await;
+    let members = readback["tasks"].as_array().unwrap();
+    assert_eq!(members.len(), 2);
+    for id in [&first["task_ids"][0], &second["task_ids"][0]] {
+        assert!(members.iter().any(|task| &task["task_id"] == id));
+    }
+}
+
+#[tokio::test]
 async fn materialize_retries_replay_the_committed_batch() {
     let app = TestAppBuilder::default().build().await;
     let addr = spawn_server(&app).await;
