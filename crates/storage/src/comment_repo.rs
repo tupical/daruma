@@ -24,6 +24,13 @@ impl CommentRepo {
 
     /// List all non-deleted comments for a task, ordered by creation time.
     pub async fn list_for_task(&self, task_id: TaskId) -> Result<Vec<Comment>> {
+        Self::list_for_task_on(&self.pool, task_id).await
+    }
+
+    pub async fn list_for_task_on<'e>(
+        executor: impl SqliteExecutor<'e>,
+        task_id: TaskId,
+    ) -> Result<Vec<Comment>> {
         let rows = sqlx::query(
             "SELECT id, task_id, parent_id, author_json, body, kind, \
              created_at, edited_at, deleted_at \
@@ -32,7 +39,7 @@ impl CommentRepo {
              ORDER BY created_at ASC",
         )
         .bind(task_id.to_string())
-        .fetch_all(&self.pool)
+        .fetch_all(executor)
         .await
         .map_err(|e| CoreError::storage(e.to_string()))?;
 

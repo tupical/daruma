@@ -149,8 +149,8 @@ async fn context_and_search_after_linking_tasks() {
     assert_eq!(status, StatusCode::OK);
     let rows = summary["items"].as_array().unwrap();
     let task = rows.iter().find(|row| row["id"] == graph_task_node(&to_id)).unwrap();
-    assert_eq!(task["owner_ref"]["id"], serde_json::json!(app.admin_agent_id));
-    assert_eq!(task["is_foreign"], false);
+    assert_eq!(task["owner_ref"], serde_json::json!({"kind":"unknown"}));
+    assert_eq!(task.get("is_foreign"), Some(&Value::Null));
     let project = rows.iter().find(|row| row["kind"] == "Project").unwrap();
     assert_eq!(project.get("is_foreign"), Some(&Value::Null));
 
@@ -175,13 +175,15 @@ async fn compact_context_keeps_provenance_and_paginates_whole_rows() {
     let app = test_app().await;
     let token = &app.admin_token;
     let project = create_project(&app, token, "Two owners").await;
+    let (personal, principal) = common::mint_pat(&app.auth_store(), [daruma_auth::Capability::TaskRead].into(), daruma_auth::ProjectFilter::All).await;
     let other = daruma_shared::AgentId::new();
-    for owner in [app.admin_agent_id, other] {
+    for owner in [principal, other] {
         let (status, _) = json_post(app.router.clone(), token, "/v1/plans",
             &serde_json::json!({"plan":{"project_id":project,"title":"Plan","owner":{"kind":"user","id":owner}}}).to_string()).await;
         assert_eq!(status, StatusCode::CREATED);
     }
     sync_graph(&app).await;
+    let token = &personal;
     let root = graph_project_node(&project);
     let base = format!("/v1/workspacegraph/context?view=summary&node_id={root}&limit=1");
     let (status, first) = json_get(app.router.clone(), token, &base).await;

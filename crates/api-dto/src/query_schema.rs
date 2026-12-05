@@ -30,7 +30,7 @@ fn query_schema(
         &["field", "direction"],
     );
     let plan = object(
-        json!({"select":array(json!({"type":"string","enum":[PlanField::Id,PlanField::ProjectId,PlanField::Title,PlanField::ArchivedAt,PlanField::ReadContext,PlanField::Status]}),8)}),
+        json!({"select":array(json!({"type":"string","enum":[PlanField::Id,PlanField::ProjectId,PlanField::Title,PlanField::Description,PlanField::ArchivedAt,PlanField::ReadContext,PlanField::Status]}),8)}),
         &["select"],
     );
     let tasks = object(

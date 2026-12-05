@@ -292,7 +292,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         tool(
             "daruma_search",
             "Search tasks and comments",
-            "Full-text lookup of a named keyword across tasks, comments, and plans. To enumerate open work use `daruma_list status=active`. Returns a small page and marks truncation.",
+            "Search tasks, comments and plans. root_task_id limits hits to the task and its context. For inventory use daruma_list.",
             schema_search(),
             Dom::Tasks, D, X, Ann::Read,
         ),
@@ -1114,7 +1114,11 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
             "daruma_doc_get",
             "Get document",
             "Fetch a document by id, including its full markdown body. Pass optional `max_tokens` for a bounded excerpt when the body may be large.",
-            schema_bounded_read("document_id", "Document identifier"),
+            {
+                let mut schema = schema_bounded_read("document_id", "Document identifier");
+                schema["properties"]["root_task_id"] = json!({"type":"string"});
+                schema
+            },
             Dom::Documents, F, X, Ann::Read,
         ),
         tool(
@@ -2011,16 +2015,20 @@ async fn dispatch_tool(client: &ApiClient, name: &str, arguments: Value) -> anyh
         }
         "daruma_get" => {
             let id = resolve_task_id(&args, "id")?;
-            let resp = client.get_json(&format!("/v1/tasks/{id}")).await?;
+            let root = if args.get("root_task_id").is_some_and(|v| !v.is_null()) {
+                format!("?root_task_id={}",urlencode(&resolve_exact_id(&args, IdKind::Task,"root_task_id")?))
+            } else { String::new() };
+            let resp = client.get_json(&format!("/v1/tasks/{id}{root}")).await?;
             if args.get("comments").and_then(Value::as_bool) == Some(true) {
                 // Comments are attached after bounding so `max_tokens` only
                 // trims the description; dedup is skipped because the task
                 // version stamp does not cover comments.
                 let mut out = maybe_bounded(resp, &args, &id, "task description");
-                let comments = client.get_json(&format!("/v1/tasks/{id}/comments")).await?;
+                let comments = client.get_json(&format!("/v1/tasks/{id}/comments{root}")).await?;
                 out["comments"] = comments;
                 return Ok(out);
             }
+            if !root.is_empty() { return Ok(maybe_bounded(resp,&args,&id,"task description")); }
             let updated_at = resp
                 .get("updated_at")
                 .and_then(Value::as_str)
@@ -2134,6 +2142,9 @@ async fn dispatch_tool(client: &ApiClient, name: &str, arguments: Value) -> anyh
             let cursor = args.get("cursor").and_then(|v| v.as_str());
             let limit = mcp_collection_limit(&args);
             let mut params: Vec<(&str, String)> = vec![("query", urlencode(&query))];
+            if args.get("root_task_id").is_some_and(|v| !v.is_null()) {
+                params.push(("root_task_id", urlencode(&resolve_exact_id(&args, IdKind::Task, "root_task_id")?)));
+            }
             if let Some(s) = scope {
                 let s = s.trim();
                 if !s.is_empty() {
@@ -2640,6 +2651,12 @@ async fn dispatch_tool(client: &ApiClient, name: &str, arguments: Value) -> anyh
         "daruma_plan_get" => {
             let id = resolve_plan_id(&args, "id")?;
             let view = view_arg(&args, "progress", &["progress", "detail", "tasks"])?;
+            if args.get("root_task_id").is_some_and(|v| !v.is_null()) {
+                if view != "detail" { anyhow::bail!("root_task_id requires view=detail"); }
+                let root = resolve_exact_id(&args, IdKind::Task,"root_task_id")?;
+                let resp = client.get_json(&format!("/v1/plans/{id}?root_task_id={}",urlencode(&root))).await?;
+                return Ok(maybe_bounded(resp, &args, &id, "plan detail"));
+            }
             let resp = client.get_json(&format!("/v1/plans/{id}")).await?;
             if view == "detail" {
                 // Dedup applies to the detail view only — `progress` is already
@@ -3635,7 +3652,11 @@ async fn dispatch_tool(client: &ApiClient, name: &str, arguments: Value) -> anyh
         }
         "daruma_doc_get" => {
             let id = resolve_doc_id(&args, "document_id")?;
-            let resp = client.get_json(&format!("/v1/documents/{id}")).await?;
+            let mut path = format!("/v1/documents/{id}");
+            if args.get("root_task_id").is_some_and(|v| !v.is_null()) {
+                path.push_str(&format!("?root_task_id={}", urlencode(&resolve_exact_id(&args, IdKind::Task, "root_task_id")?)));
+            }
+            let resp = client.get_json(&path).await?;
             Ok(maybe_bounded(resp, &args, &id, "document content"))
         }
         "daruma_doc_append" => {
@@ -3973,6 +3994,7 @@ fn schema_bounded_read(field: &str, id_desc: &str) -> Value {
 
 fn schema_get_task() -> Value {
     let mut schema = schema_bounded_read_ext("id", None, true);
+    schema["properties"]["root_task_id"] = json!({"type":"string"});
     schema["properties"]["comments"] = json!({
         "type":"boolean",
         "default": false,
@@ -4559,6 +4581,7 @@ fn schema_search() -> Value {
     json!({
         "type":"object",
         "properties": {
+            "root_task_id": {"type":"string"},
             "query": {"type":"string"},
             "scope": {
                 "type":"string",
@@ -4784,12 +4807,13 @@ fn schema_plan_get() -> Value {
     json!({
         "type":"object",
         "properties": {
+            "root_task_id": {"type":"string"},
             "id": {"type":"string"},
             "view": {
                 "type":"string",
                 "enum":["progress","detail","tasks"],
                 "default":"progress",
-                "description":"progress: identity, counts, up to 5 active/blocked/next task titles; detail: full {plan, progress}; tasks: identity, counts and every plan task in order with status, priority, depends_on, blocked_by."
+                "description":"progress: counts and top 5 tasks; detail: full plan (root_task_id for linked reads); tasks: ordered members and blockers."
             },
             "max_tokens": {
                 "type":"integer",
@@ -4946,7 +4970,7 @@ fn schema_workspacegraph_context() -> Value {
         "type":"object",
         "properties": {
             "node_id": {"type":"string","description":"Graph node id (e.g. `task:<uuid>`, `plan:<uuid>`)"},
-            "view": {"type":"string","enum":["detail","summary"]},
+            "view": {"type":"string","enum":["detail","summary","linked"]},
             "cursor": {"type":"string"},
             "budget": {"type":"integer","minimum":512,"maximum":65536,"default":8192},
             "limit": {"type":"integer","minimum":1,"maximum":100,"default":20}

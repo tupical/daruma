@@ -10,6 +10,22 @@ use daruma_events::{Event, EventEnvelope};
 use daruma_shared::{CoreError, PlanId, ProjectId, Result, TaskId, Timestamp};
 use sqlx::{Row, SqlitePool};
 
+/// Bind the canonical task/plan root, directly accessible projects (JSON null for All),
+/// PlanRead, and TaskRelationRead. UNION visits each reachable ID once, even in cycles.
+pub const READ_CONTEXT_NODES: &str = "WITH RECURSIVE
+    roots(id,project_id) AS (
+        SELECT id,project_id FROM tasks WHERE id=?1
+        UNION ALL SELECT id,project_id FROM plans WHERE id=?1 AND ?3),
+    edges(a,b) AS (
+        SELECT pt.task_id,pt.plan_id FROM plan_tasks pt JOIN tasks t ON t.id=pt.task_id
+        JOIN plans p ON p.id=pt.plan_id WHERE ?3
+        UNION ALL SELECT rel.from_task,rel.to_task FROM task_relations rel
+        JOIN tasks a ON a.id=rel.from_task JOIN tasks b ON b.id=rel.to_task WHERE ?4 AND rel.kind IN ('blocks','relates_to','duplicates')),
+    reachable(id) AS (
+        SELECT id FROM roots WHERE json_type(?2)='null' OR project_id IN (SELECT value FROM json_each(?2))
+        UNION SELECT b FROM edges JOIN reachable ON a=id
+        UNION SELECT a FROM edges JOIN reachable ON b=id)";
+
 /// Read/write access to the `plans` and `plan_tasks` projection tables.
 pub struct PlanRepo {
     pub(crate) pool: SqlitePool,
@@ -145,10 +161,61 @@ impl PlanRepo {
         rows.iter().map(row_to_plan).collect()
     }
 
+    /// Verify root scope and typed reachability on the connection used to read the target.
+    pub async fn context_contains<'e>(
+        executor: impl sqlx::SqliteExecutor<'e>,
+        auth: &daruma_auth::AuthContext,
+        root: &str,
+        target: &str,
+    ) -> Result<bool> {
+        use daruma_auth::Capability;
+        if auth.require(Capability::TaskRead).is_err() {
+            return Ok(false);
+        }
+        let sql =
+            format!("{READ_CONTEXT_NODES} SELECT EXISTS(SELECT 1 FROM reachable WHERE id=?5)");
+        sqlx::query_scalar(&sql)
+            .bind(root)
+            .bind(Self::root_projects_json(&auth.scope.projects))
+            .bind(auth.require(Capability::PlanRead).is_ok())
+            .bind(auth.require(Capability::TaskRelationRead).is_ok())
+            .bind(target)
+            .fetch_one(executor)
+            .await
+            .map_err(|e| CoreError::storage(e.to_string()))
+    }
+
+    /// Stored task-to-plan edges reachable through a directly readable root.
+    /// The parameter is a JSON array of canonical project IDs, or JSON null for All.
+    pub fn readable_memberships_sql(projects_param: &str) -> String {
+        format!(
+            "SELECT pt.task_id,pt.plan_id,pt.position FROM plan_tasks pt
+            JOIN tasks root ON root.id=pt.task_id WHERE json_type({projects_param})='null'
+            OR root.project_id IN (SELECT value FROM json_each({projects_param}))"
+        )
+    }
+
+    pub fn root_projects_json(scope: &daruma_auth::ProjectFilter) -> String {
+        match scope {
+            daruma_auth::ProjectFilter::All => "null".into(),
+            daruma_auth::ProjectFilter::Only { projects } => {
+                serde_json::json!(projects.iter().map(ToString::to_string).collect::<Vec<_>>())
+                    .to_string()
+            }
+        }
+    }
+
     /// Every plan that contains this task, ordered by membership position then
     /// plan creation time. Backed by `idx_plan_tasks_task` (migration 0008),
     /// so the join is bounded even at 10k+ tasks / plan_tasks rows.
     pub async fn list_plans_for_task(&self, task_id: TaskId) -> Result<Vec<Plan>> {
+        Self::list_plans_for_task_on(&self.pool, task_id).await
+    }
+
+    pub async fn list_plans_for_task_on<'e>(
+        executor: impl sqlx::SqliteExecutor<'e>,
+        task_id: TaskId,
+    ) -> Result<Vec<Plan>> {
         let rows = sqlx::query(
             "SELECT p.id, p.project_id, p.parent_plan_id, p.title, p.description, p.goal, \
              p.success_criteria_json, p.status, p.owner_json, p.created_at, p.updated_at, p.archived_at, p.source_brief, p.source_ref \
@@ -158,7 +225,7 @@ impl PlanRepo {
              ORDER BY pt.position ASC, p.created_at ASC",
         )
         .bind(task_id.to_string())
-        .fetch_all(&self.pool)
+        .fetch_all(executor)
         .await
         .map_err(|e| CoreError::storage(e.to_string()))?;
 

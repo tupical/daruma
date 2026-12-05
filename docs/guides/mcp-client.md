@@ -318,11 +318,28 @@ current holder have distinct meanings. The task field ownership taxonomy in
 `daruma_domain::field_ownership` governs amendments and execution updates.
 Selecting a field grants read access only.
 
+A project-scoped caller can read an accessible task with `daruma_get` even when
+a blocker belongs to another project. The response contains the task and its
+current claim.
+
 A linked read grant requires an authenticated Task or Plan root and a verified
 typed relationship. A linked-context adapter must return the stable owner
 reference, `is_foreign` relative to the acting owner, the root reference and the
 relationship that granted access. Clients cannot supply an owner or grant in the
-AST. The native plan projection checks PlanRead and project visibility. Requesting
-`read_context` requires the trusted resolver. A
-membership requiring a cross-owner grant fails until the linked-context resolver
-can establish it. Writes, assignment and claim check their own permissions.
+AST. Selecting `include.plans.select: ["description", "read_context"]` on a task
+returns the complete plan description and the stored membership that grants access.
+The caller needs TaskRead on the root and PlanRead. Each query page checks the
+current root scope and current memberships. Direct plan reads and writes use
+their own permissions.
+
+`owner_ref` is a tagged object: `{"kind":"user","id":"<uuid>"}`,
+`{"kind":"workspace"}`, or `{"kind":"unknown"}`. `is_foreign` compares two
+identified users. It is JSON null for legacy owners without an ID, for non-user
+owners, and when there is no authenticated user principal.
+
+Use `daruma_workspacegraph_context` with a task or plan node and `view=linked`
+to page through live plan memberships, current task relations and task-anchored
+documents. Each page rechecks the root and returns whole text fields. A
+workspace graph lineage string does not grant access.
+`daruma_get`, `daruma_search`, `daruma_doc_get`, and `daruma_plan_get` (detail view) accept
+`root_task_id` for a contextual read.

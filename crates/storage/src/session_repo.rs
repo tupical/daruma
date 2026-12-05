@@ -20,12 +20,19 @@ impl SessionRepo {
     // ── queries ──────────────────────────────────────────────────────────────
 
     pub async fn get(&self, id: AgentSessionId) -> Result<Option<AgentSession>> {
+        Self::get_on(&self.pool, id).await
+    }
+
+    pub async fn get_on<'e>(
+        executor: impl sqlx::SqliteExecutor<'e>,
+        id: AgentSessionId,
+    ) -> Result<Option<AgentSession>> {
         let row = sqlx::query(
             "SELECT id, agent_id, parent_agent_id, started_at, ended_at, \
              metadata_json, plan_steps_json FROM agent_sessions WHERE id = ?",
         )
         .bind(id.to_string())
-        .fetch_optional(&self.pool)
+        .fetch_optional(executor)
         .await
         .map_err(|e| CoreError::storage(e.to_string()))?;
 

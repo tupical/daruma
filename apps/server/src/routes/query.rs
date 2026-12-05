@@ -51,6 +51,29 @@ fn order_by(columns: &[(String, &str)]) -> String {
         .collect::<Vec<_>>()
         .join(",")
 }
+fn read_context(root: &str, owner: &str, via: &str) -> String {
+    format!(
+        "'read_context',json_object('root_ref',json_object('task',substr({root}.id,5)),
+        'owner_ref',json({owner}),'access_via','{via}')"
+    )
+}
+
+// Normalize only the server-generated provenance before validating the public row DTO.
+fn resolve_owners(row: &mut Value, caller: Option<uuid::Uuid>) {
+    if let Some(context) = row.get_mut("read_context") {
+        let owner = OwnerRef::from_stored(&context["owner_ref"]);
+        context["owner_ref"] = json!(owner);
+        context["is_foreign"] = json!(owner.is_foreign(caller));
+    }
+    for key in ["tasks", "plans"] {
+        if let Some(children) = row.get_mut(key).and_then(Value::as_array_mut) {
+            for child in children {
+                resolve_owners(child, caller);
+            }
+        }
+    }
+}
+
 fn projection(fields: &[SelectField], alias: &str) -> Result<String, ApiError> {
     let mut columns = Vec::new();
     for field in fields {
@@ -62,7 +85,9 @@ fn projection(fields: &[SelectField], alias: &str) -> Result<String, ApiError> {
             SelectField::Description => ("description", "description"),
             SelectField::ProjectId => ("project_id", "project_id"),
             SelectField::ReadContext => {
-                return Err(unavailable("authenticated root-context resolver"))
+                // Task stores authorship and assignment, without a separate owner.
+                columns.push(read_context(alias, "NULL", "root"));
+                continue;
             }
             SelectField::SourceEventId => ("source_event_id", "source_event_id"),
             SelectField::Revision => ("revision", "updated_event_id"),
@@ -287,18 +312,12 @@ pub(super) async fn execute(
         } else {
             conditions.join(" AND ")
         };
-        let mut check_params = Params(params.0.clone());
-        let (mut task_ok, mut plan_ok) = ("1".to_owned(), "1".to_owned());
-        if let ProjectFilter::Only { projects } = &auth.scope.projects {
-            task_ok = scoped("t.project_id", projects, &mut check_params);
-            plan_ok = scoped("p.project_id", projects, &mut check_params);
-        }
         let sql=format!("SELECT EXISTS(SELECT 1 FROM tasks r WHERE ({root}) AND (
-            EXISTS(SELECT 1 FROM ({DEPENDENCIES}) d LEFT JOIN tasks t ON t.id=d.id WHERE t.id IS NULL OR NOT COALESCE(({task_ok}),0))
+            EXISTS(SELECT 1 FROM ({DEPENDENCIES}) d LEFT JOIN tasks t ON t.id=d.id WHERE t.id IS NULL)
             OR EXISTS(SELECT 1 FROM plan_tasks pt LEFT JOIN plans p ON p.id=pt.plan_id WHERE pt.task_id=r.id AND
-                (json_type(pt.depends_on_json)<>'array' OR p.id IS NULL OR NOT COALESCE(({plan_ok}),0)))))");
+                (json_type(pt.depends_on_json)<>'array' OR p.id IS NULL))))");
         let mut check = sqlx::query_scalar::<_, bool>(&sql);
-        for v in check_params.0 {
+        for v in &params.0 {
             check = check.bind(v);
         }
         if check
@@ -333,24 +352,25 @@ pub(super) async fn execute(
                     PlanField::Id => "id",
                     PlanField::ProjectId => "project_id",
                     PlanField::Title => "title",
+                    PlanField::Description => "description",
                     PlanField::Status => "status",
                     PlanField::ReadContext => {
-                        return Err(unavailable("authenticated root-context resolver"))
+                        columns.push(read_context("r", "p.owner_json", "plan_membership"));
+                        continue;
                     }
                     PlanField::ArchivedAt => "archived_at",
                 };
                 columns.push(format!("'{key}',p.{key}"));
             }
-            // A missing or differently scoped membership needs the verified root-context resolver.
-            // Return an unavailable result for that page instead of silently dropping the plan.
-            let visible = match &auth.scope.projects {
-                ProjectFilter::All => "1".to_owned(),
-                ProjectFilter::Only { projects } => scoped("p.project_id", projects, &mut params),
-            };
+            // The authenticated root and stored membership are read in the same snapshot.
+            let allowed = params.bind(daruma_storage::PlanRepo::root_projects_json(
+                &auth.scope.projects,
+            ));
+            let memberships = daruma_storage::PlanRepo::readable_memberships_sql(&allowed);
             let cols = columns.join(",");
             item=format!("json_set({item},'$.plans',json((SELECT CASE WHEN count(*)>32 OR min(ok)=0 THEN 'null' ELSE json_group_array(json(child)) END FROM
-                (SELECT json_object({cols}) child, (p.id IS NOT NULL AND COALESCE(({visible}),0)) ok
-                 FROM plan_tasks pt LEFT JOIN plans p ON pt.plan_id=p.id WHERE pt.task_id=r.id ORDER BY pt.plan_id LIMIT 33))))");
+                (SELECT json_object({cols}) child, (p.id IS NOT NULL) ok
+                 FROM ({memberships}) pt LEFT JOIN plans p ON pt.plan_id=p.id WHERE pt.task_id=r.id ORDER BY pt.plan_id LIMIT 33))))");
         }
     }
     let columns = order(q.sort.as_deref().expect("normalized sort"), "r");
@@ -427,10 +447,11 @@ pub(super) async fn execute(
     } else {
         None
     };
+    let caller = auth.user_principal().map(|id| id.as_uuid());
     let bytes = if tasks {
-        encode_page::<TaskRow>(rows, hash, next_cursor, now)?
+        encode_page::<TaskRow>(rows, hash, next_cursor, now, caller)?
     } else {
-        encode_page::<ProjectRow>(rows, hash, next_cursor, now)?
+        encode_page::<ProjectRow>(rows, hash, next_cursor, now, caller)?
     };
     Ok((
         [(axum::http::header::CONTENT_TYPE, "application/json")],
@@ -443,19 +464,18 @@ fn encode_page<T: ProjectedRow + serde::de::DeserializeOwned + Serialize>(
     hash: String,
     next_cursor: Option<String>,
     now: daruma_shared::Timestamp,
+    caller: Option<uuid::Uuid>,
 ) -> Result<Vec<u8>, ApiError> {
     let mut items: Vec<T> = Vec::with_capacity(rows.len());
     for (row, _) in rows {
-        let typed = serde_json::from_str(&row).map_err(|_| {
-            if serde_json::from_str::<Value>(&row)
-                .ok()
-                .is_some_and(|row| row.get("plans") == Some(&Value::Null))
-            {
-                unavailable("verified or bounded plan context")
-            } else {
-                CoreError::storage("invalid stored query row").into()
-            }
-        })?;
+        let mut value: Value = serde_json::from_str(&row)
+            .map_err(|_| CoreError::storage("invalid stored query row"))?;
+        if value.get("plans") == Some(&Value::Null) {
+            return Err(unavailable("verified or bounded plan context"));
+        }
+        resolve_owners(&mut value, caller);
+        let typed = serde_json::from_value(value)
+            .map_err(|_| CoreError::storage("invalid stored query row"))?;
         items.push(typed);
     }
     let has_more = next_cursor.is_some();

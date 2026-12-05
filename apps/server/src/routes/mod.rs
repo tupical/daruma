@@ -561,10 +561,12 @@ fn require_project_scope(
     if project_visible(auth, project_id) {
         Ok(())
     } else {
-        Err(ApiError::from(CoreError::forbidden(
-            "project access denied",
-        )))
+        Err(project_access_denied())
     }
+}
+
+fn project_access_denied() -> ApiError {
+    ApiError::from(CoreError::forbidden("project access denied"))
 }
 
 /// [`require_project_scope`] by plan id. An unknown plan passes: the handler
@@ -665,6 +667,8 @@ async fn list_tasks(
 
 #[derive(Deserialize, Default)]
 struct SearchHttpQuery {
+    #[serde(default, deserialize_with = "optional_root_task")]
+    root_task_id: Option<TaskId>,
     query: String,
     /// Comma-separated subset of `tasks`, `comments`, `plans`.
     scope: Option<String>,
@@ -689,6 +693,9 @@ async fn search(
     }
 
     let scopes = parse_search_scopes(q.scope.as_deref())?;
+    if q.root_task_id.is_some() && scopes.contains(&SearchScope::Comments) {
+        auth.require(Capability::CommentRead).map_err(ApiError::from_missing_cap)?;
+    }
     if scopes.contains(&SearchScope::Tasks) || scopes.contains(&SearchScope::Comments) {
         auth.require(Capability::TaskRead)
             .map_err(ApiError::from_missing_cap)?;
@@ -708,7 +715,7 @@ async fn search(
     // A project-scoped token drops foreign hits after the search: fetch them
     // all so the page is not short of the hits it may see.
     let scoped = !matches!(auth.scope.projects, ProjectFilter::All);
-    let fetch_limit = if scoped {
+    let fetch_limit = if scoped || q.root_task_id.is_some() {
         usize::MAX
     } else if page {
         requested_limit
@@ -718,7 +725,7 @@ async fn search(
         requested_limit.unwrap_or(usize::MAX)
     };
     let project_id = parse_search_project(q.project_id.as_deref())?;
-    if project_id.is_some() {
+    if project_id.is_some() && q.root_task_id.is_none() {
         require_project_scope(&auth, project_id)?;
     }
     let provider = FtsSearchProvider::new(
@@ -736,7 +743,34 @@ async fn search(
         .await
         .map_err(ApiError::from)?;
     let mut hits = hits;
-    hits.retain(|hit| project_visible(&auth, hit.project_id));
+    if let Some(root) = q.root_task_id {
+        auth.require(Capability::TaskRead)
+            .map_err(ApiError::from_missing_cap)?;
+        let mut tx = state.plans.begin_read().await?;
+        readable_root_task(&mut tx, &auth, root, &root.to_string()).await?;
+        let sql = format!(
+            "{} SELECT id FROM reachable",
+            daruma_storage::plan_repo::READ_CONTEXT_NODES
+        );
+        let ids: std::collections::HashSet<String> = sqlx::query_scalar(&sql)
+            .bind(root.to_string())
+            .bind(daruma_storage::PlanRepo::root_projects_json(
+                &auth.scope.projects,
+            ))
+            .bind(auth.require(Capability::PlanRead).is_ok())
+            .bind(auth.require(Capability::TaskRelationRead).is_ok())
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| CoreError::storage(e.to_string()))?
+            .into_iter()
+            .collect();
+        hits.retain(|hit| {
+            hit.task_id.is_some_and(|id| ids.contains(&id.to_string()))
+                || hit.plan_id.is_some_and(|id| ids.contains(&id.to_string()))
+        });
+    } else {
+        hits.retain(|hit| project_visible(&auth, hit.project_id));
+    }
 
     if page {
         let limit = requested_limit.unwrap_or_else(|| hits.len().saturating_sub(offset).max(1));
@@ -919,27 +953,62 @@ fn parse_status_filter(raw: Option<&str>) -> Result<Option<Vec<daruma_domain::St
     Ok(Some(out))
 }
 
+async fn readable_root_task(
+    conn: &mut sqlx::SqliteConnection,
+    auth: &AuthContext,
+    task_id: TaskId,
+    id: &str,
+) -> Result<Task, ApiError> {
+    let task = daruma_storage::TaskRepo::get_on(conn, task_id).await?;
+    let t = task.ok_or_else(|| match auth.scope.projects {
+        ProjectFilter::All => ApiError::from(CoreError::not_found(format!("task {id}"))),
+        ProjectFilter::Only { .. } => project_access_denied(),
+    })?;
+    require_project_scope(auth, t.project_id)?;
+    Ok(t)
+}
+
+async fn readable_task_in_context(
+    conn: &mut sqlx::SqliteConnection, auth: &AuthContext, root: Option<TaskId>, target: TaskId, raw: &str,
+) -> Result<Task, ApiError> {
+    let Some(root) = root else { return readable_root_task(conn, auth, target, raw).await; };
+    if !daruma_storage::PlanRepo::context_contains(&mut *conn, auth, &root.to_string(), &target.to_string()).await? {
+        return Err(project_access_denied());
+    }
+    daruma_storage::TaskRepo::get_on(conn, target).await?.ok_or_else(project_access_denied)
+}
+
 async fn get_task(
     auth: axum::Extension<AuthContext>,
     State(state): State<AppState>,
     Path(id): Path<String>,
+    Query(root): Query<ContextRootQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
     auth.require(Capability::TaskRead)
         .map_err(ApiError::from_missing_cap)?;
     let task_id = parse_id(&id, "task id")?;
-    let task = state.tasks.get(task_id).await.map_err(ApiError::from)?;
-    let t = task.ok_or_else(|| ApiError::from(CoreError::not_found(format!("task {id}"))))?;
-    require_project_scope(&auth, t.project_id)?;
-    let current_claim = state
-        .claims
-        .get_active_for_task(task_id)
+    let mut tx = state
+        .projects
+        .pool()
+        .begin()
         .await
-        .map_err(ApiError::from)?;
+        .map_err(|e| CoreError::storage(e.to_string()))?;
+    let t = readable_task_in_context(&mut tx, &auth, root.root_task_id, task_id, &id).await?;
+    let current_claim =
+        daruma_storage::AgentClaimRepo::get_active_for_task_on(&mut *tx, task_id).await?;
     let mut response =
         serde_json::to_value(t).map_err(|err| ApiError::from(CoreError::serde(err.to_string())))?;
-    response["current_claim"] = requester_claim_projection(&state, current_claim, auth.agent_id)
+    if let Some(root) = root.root_task_id {
+        use daruma_api_dto::query::{AccessVia, OwnerRef, ReadContext, RootRef};
+        response["read_context"] = json!(ReadContext { root_ref: RootRef::Task(root), owner_ref: OwnerRef::Unknown,
+            is_foreign: None, access_via: if root == task_id {AccessVia::Root} else {AccessVia::LinkedContext} });
+    }
+    response["current_claim"] = requester_claim_projection(&mut *tx, current_claim, auth.agent_id)
         .await
         .map_err(ApiError::from)?;
+    tx.commit()
+        .await
+        .map_err(|e| CoreError::storage(e.to_string()))?;
     Ok(Json(response))
 }
 
@@ -1000,8 +1069,8 @@ fn claim_session_projection(session: &AgentSession) -> Value {
     })
 }
 
-async fn requester_claim_projection(
-    state: &AppState,
+async fn requester_claim_projection<'e>(
+    executor: impl sqlx::SqliteExecutor<'e>,
     claim: Option<ActiveClaim>,
     requester: AgentId,
 ) -> Result<Value, CoreError> {
@@ -1009,7 +1078,7 @@ async fn requester_claim_projection(
         return Ok(Value::Null);
     };
     let session = match claim.session_id {
-        Some(session_id) => state.sessions.get(session_id).await?,
+        Some(session_id) => daruma_storage::SessionRepo::get_on(executor, session_id).await?,
         None => None,
     };
     Ok(json!({
@@ -5752,15 +5821,24 @@ async fn list_task_comments(
     auth: axum::Extension<AuthContext>,
     State(state): State<AppState>,
     Path(task_id_str): Path<String>,
+    Query(root): Query<ContextRootQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
     auth.require(Capability::CommentRead)
         .map_err(ApiError::from_missing_cap)?;
     let task_id = parse_id(&task_id_str, "task id")?;
-    let comments = state
-        .comments
-        .list_for_task(task_id)
+    let mut tx = state
+        .projects
+        .pool()
+        .begin()
         .await
-        .map_err(ApiError::from)?;
+        .map_err(|e| CoreError::storage(e.to_string()))?;
+    if root.root_task_id.is_some() || matches!(auth.scope.projects, ProjectFilter::Only { .. }) {
+        readable_task_in_context(&mut tx, &auth, root.root_task_id, task_id, &task_id_str).await?;
+    }
+    let comments = daruma_storage::CommentRepo::list_for_task_on(&mut *tx, task_id).await?;
+    tx.commit()
+        .await
+        .map_err(|e| CoreError::storage(e.to_string()))?;
     Ok(Json(comments))
 }
 
@@ -6395,11 +6473,36 @@ async fn get_plan(
     auth: axum::Extension<AuthContext>,
     State(state): State<AppState>,
     Path(id_str): Path<String>,
+    Query(root): Query<ContextRootQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
     auth.require(Capability::PlanRead)
         .map_err(ApiError::from_missing_cap)?;
     let plan_id = parse_plan_ref(&id_str)?;
     let mut tx = state.plans.begin_read().await.map_err(ApiError::from)?;
+    if let Some(task) = root.root_task_id {
+        use daruma_api_dto::query::{AccessVia, OwnerRef, ReadContext, RootRef};
+        if !daruma_storage::PlanRepo::context_contains(
+            &mut *tx,
+            &auth,
+            &task.to_string(),
+            &plan_id.to_string(),
+        )
+        .await?
+        {
+            return Err(project_access_denied());
+        }
+        let plan = daruma_storage::PlanRepo::get_on(&mut *tx, plan_id)
+            .await?
+            .ok_or_else(project_access_denied)?;
+        let owner_ref = OwnerRef::from_stored(&json!(plan.owner));
+        let context = ReadContext {
+            root_ref: RootRef::Task(task),
+            owner_ref,
+            is_foreign: owner_ref.is_foreign(auth.user_principal().map(|id| id.as_uuid())),
+            access_via: AccessVia::LinkedContext,
+        };
+        return Ok(Json(json!({"plan": plan,"read_context":context})));
+    }
     let plan = daruma_storage::PlanRepo::get_on(&mut *tx, plan_id)
         .await
         .map_err(ApiError::from)?
@@ -6742,9 +6845,10 @@ async fn get_can_start(
     response["transition_allowed"] = json!(transition_allowed);
     response["transition_scope"] = json!("lifecycle_rules_only");
     response["content_policy"] = json!("not_evaluated");
-    response["current_claim"] = requester_claim_projection(&state, current_claim, auth.agent_id)
-        .await
-        .map_err(ApiError::from)?;
+    response["current_claim"] =
+        requester_claim_projection(state.projects.pool(), current_claim, auth.agent_id)
+            .await
+            .map_err(ApiError::from)?;
     if claimed_by_other {
         response["ready"] = json!(false);
         response["reason"] = json!("claimed_by_other");
@@ -6764,19 +6868,15 @@ async fn list_task_plans(
 ) -> Result<impl IntoResponse, ApiError> {
     auth.require(Capability::PlanRead)
         .map_err(ApiError::from_missing_cap)?;
-    let task_id = parse_id(id_str, "task id")?;
-    require_task_scope(&state, &auth, task_id).await?;
-    let plans = state
-        .plans
-        .list_plans_for_task(task_id)
-        .await
-        .map_err(ApiError::from)?;
-    Ok(Json(
-        plans
-            .into_iter()
-            .filter(|p| auth.scope.projects.allows(Some(p.project_id)))
-            .collect::<Vec<_>>(),
-    ))
+    let task_id = parse_id(&id_str, "task id")?;
+    let mut tx = state.plans.begin_read().await?;
+    readable_root_task(&mut tx, &auth, task_id, &id_str).await?;
+    let mut plans = daruma_storage::PlanRepo::list_plans_for_task_on(&mut *tx, task_id).await?;
+    // Reading via a task grants access to member plans only if both reads are allowed.
+    if auth.require(Capability::TaskRead).is_err() {
+        plans.retain(|p| project_visible(&auth, Some(p.project_id)));
+    }
+    Ok(Json(plans))
 }
 
 #[derive(Deserialize, Default)]
@@ -9004,21 +9104,62 @@ async fn create_document(
     ))
 }
 
+#[derive(Deserialize)]
+struct ContextRootQuery {
+    #[serde(default, deserialize_with = "optional_root_task")]
+    root_task_id: Option<TaskId>,
+}
+
+fn optional_root_task<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<TaskId>, D::Error> {
+    let raw = String::deserialize(d)?;
+    raw.parse().map(Some).map_err(serde::de::Error::custom)
+}
+
 /// `GET /v1/documents/{id}` — fetch a single document.
 async fn get_document(
     auth: axum::Extension<AuthContext>,
     State(state): State<AppState>,
     Path(id_str): Path<String>,
+    Query(root): Query<ContextRootQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
+    use daruma_api_dto::query::{AccessVia, OwnerRef, ReadContext, RootRef};
     auth.require(Capability::DocumentRead)
         .map_err(ApiError::from_missing_cap)?;
     let id = parse_id(&id_str, "document id")?;
-    let doc = state
-        .documents
-        .get(id)
-        .await
-        .map_err(ApiError::from)?
-        .ok_or_else(|| ApiError::from(CoreError::not_found(format!("document {id_str}"))))?;
+    let mut tx = state.plans.begin_read().await?;
+    let doc = daruma_storage::DocumentRepo::get_on(&mut *tx, id)
+        .await?
+        .ok_or_else(|| match (&auth.scope.projects, root.root_task_id) {
+            (ProjectFilter::All, None) => {
+                ApiError::from(CoreError::not_found(format!("document {id_str}")))
+            }
+            _ => project_access_denied(),
+        })?;
+    let context = if let Some(task) = root.root_task_id {
+        auth.require(Capability::TaskRead)
+            .map_err(ApiError::from_missing_cap)?;
+        let anchor = doc.task_id.ok_or_else(project_access_denied)?;
+        if !daruma_storage::PlanRepo::context_contains(
+            &mut *tx,
+            &auth,
+            &task.to_string(),
+            &anchor.to_string(),
+        )
+        .await?
+        {
+            return Err(project_access_denied());
+        }
+        Some(ReadContext {
+            root_ref: RootRef::Task(task),
+            owner_ref: OwnerRef::Workspace,
+            is_foreign: None,
+            access_via: AccessVia::DocumentTask,
+        })
+    } else {
+        require_project_scope(&auth, Some(doc.project_id))?;
+        None
+    };
+    drop(tx);
 
     // Passive read-tracking (Audit primitives task A): record the read,
     // throttled per (document, actor) to ≤ once/hour so repeated fetches don't
@@ -9032,7 +9173,11 @@ async fn get_document(
         tracing::warn!(error = %e, document_id = %id, "doc read-tracking update failed");
     }
 
-    Ok(Json(serde_json::json!({ "document": doc })))
+    let mut response = json!({ "document": doc });
+    if let Some(context) = context {
+        response["read_context"] = json!(context);
+    }
+    Ok(Json(response))
 }
 
 /// Throttle window for document read-tracking: a read by the same actor within

@@ -89,7 +89,7 @@ fn initialize_result(instructions: &str) -> Value {
             "experimental": { "daruma/query": { "version": 1, "profile": "full",
                 "resources": ["tasks","projects"], "related": ["projects.tasks", "tasks.plans"],
                 "requires": {"assignee":["durable_assignment_projection","verified_logical_selector_for_equality"]},
-                "unavailable": ["readiness.unblocked", "read_context"] } },
+                "unavailable": ["readiness.unblocked"] } },
             "prompts": { "listChanged": false },
             "tools": { "listChanged": false }
         },

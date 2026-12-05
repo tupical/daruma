@@ -72,6 +72,13 @@ impl AuthContext {
         }
     }
 
+    /// Only personal tokens identify a user without a host assertion.
+    pub fn user_principal(&self) -> Option<AgentId> {
+        self.principal_id.or_else(|| {
+            matches!(self.token_kind, TokenKind::Pat | TokenKind::Usr).then_some(self.agent_id)
+        })
+    }
+
     /// Derive the [`Actor`] that should be attributed to commands/events
     /// dispatched on behalf of this token.
     ///

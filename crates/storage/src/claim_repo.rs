@@ -105,6 +105,13 @@ impl AgentClaimRepo {
     /// Return the single live claim generation that currently owns `task_id`.
     /// This is the read-side counterpart of the task-level claim CAS.
     pub async fn get_active_for_task(&self, task_id: TaskId) -> Result<Option<ActiveClaim>> {
+        Self::get_active_for_task_on(&self.pool, task_id).await
+    }
+
+    pub async fn get_active_for_task_on<'e>(
+        executor: impl sqlx::SqliteExecutor<'e>,
+        task_id: TaskId,
+    ) -> Result<Option<ActiveClaim>> {
         let now = Utc::now().to_rfc3339();
         let row = sqlx::query(
             "SELECT agent_id, task_id, acquired_at, expires_at, run_id, claim_id, session_id \
@@ -113,7 +120,7 @@ impl AgentClaimRepo {
         )
         .bind(task_id.to_string())
         .bind(&now)
-        .fetch_optional(&self.pool)
+        .fetch_optional(executor)
         .await
         .map_err(|e| CoreError::storage(e.to_string()))?;
 

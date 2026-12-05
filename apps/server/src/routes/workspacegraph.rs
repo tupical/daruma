@@ -135,6 +135,117 @@ pub async fn status(
     Ok(Json(status))
 }
 
+/// Traverse only projection relations whose writers check the endpoints. The graph
+/// sidecar also contains caller-declared lineage and cannot confer a read grant.
+async fn linked_context(
+    state: &AppState,
+    auth: &AuthContext,
+    node: &str,
+    q: &ContextQuery,
+) -> Result<axum::response::Response, ApiError> {
+    use daruma_api_dto::query::{AccessVia, OwnerRef, ReadContext, RootRef};
+    use serde_json::{json, Value};
+    let budget = q.budget.unwrap_or(8192);
+    if !(512..=65536).contains(&budget) {
+        return Err(CoreError::validation("budget must be 512..65536 bytes").into());
+    }
+    let mut tx = state.plans.begin_read().await?;
+    let (root, key) = if let Some(raw) = node.strip_prefix("task:") {
+        let id = super::parse_id(raw, "task")?;
+        super::readable_root_task(&mut tx, auth, id, raw).await?;
+        (RootRef::Task(id), id.to_string())
+    } else if let Some(raw) = node.strip_prefix("plan:") {
+        auth.require(Capability::PlanRead)
+            .map_err(ApiError::from_missing_cap)?;
+        let id = super::parse_id(raw, "plan")?;
+        let project: String = sqlx::query_scalar("SELECT project_id FROM plans WHERE id=?")
+            .bind(daruma_shared::PlanId::to_string(&id))
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| CoreError::storage(e.to_string()))?
+            .ok_or_else(super::project_access_denied)?;
+        super::require_project_scope(auth, Some(super::parse_id(project, "project")?))?;
+        (RootRef::Plan(id), id.to_string())
+    } else {
+        return Err(CoreError::validation("linked context requires a task or plan root").into());
+    };
+    let after = match &q.cursor {
+        Some(cursor) => {
+            let (bound, after): (RootRef, String) = serde_json::from_str(cursor)
+                .map_err(|_| CoreError::validation("invalid linked cursor"))?;
+            if bound != root {
+                return Err(CoreError::validation("invalid linked cursor").into());
+            }
+            after
+        }
+        None => String::new(),
+    };
+    let limit = default_limit(q.limit) as usize;
+    let nodes = daruma_storage::plan_repo::READ_CONTEXT_NODES;
+    let sql = format!("{nodes}, items(id,kind,title,body,owner) AS (
+            SELECT t.id,'task',t.title,t.description,NULL FROM reachable r JOIN tasks t ON t.id=r.id
+            UNION ALL SELECT p.id,'plan',p.title,p.description,p.owner_json FROM reachable r JOIN plans p ON p.id=r.id
+            UNION ALL SELECT d.id,'document',d.title,d.content,NULL FROM reachable r JOIN documents d ON d.task_id=r.id WHERE ?5
+            UNION ALL SELECT a.id,'artifact',a.title,a.description,NULL FROM reachable r JOIN artifacts a ON a.task_id=r.id WHERE ?8
+            UNION ALL SELECT c.id,'comment','',c.body,NULL FROM reachable r JOIN comments c ON c.task_id=r.id WHERE ?9)
+         SELECT id,kind,title,body,owner FROM items WHERE id>?6 ORDER BY id LIMIT ?7");
+    let rows: Vec<(String, String, String, String, Option<String>)> = sqlx::query_as(&sql)
+        .bind(&key)
+        .bind(daruma_storage::PlanRepo::root_projects_json(
+            &auth.scope.projects,
+        ))
+        .bind(auth.require(Capability::PlanRead).is_ok())
+        .bind(auth.require(Capability::TaskRelationRead).is_ok())
+        .bind(auth.require(Capability::DocumentRead).is_ok())
+        .bind(after)
+        .bind((limit + 1) as i64)
+        .bind(auth.require(Capability::ProjectRead).is_ok())
+        .bind(auth.require(Capability::CommentRead).is_ok())
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| CoreError::storage(e.to_string()))?;
+    let mut page = json!({"items":[],"next_cursor":null,"has_more":false});
+    let mut items = Vec::new();
+    let mut size = 0;
+    for (index, (id, kind, title, body, stored)) in rows.iter().take(limit).enumerate() {
+        let owner = match stored {
+            Some(raw) => OwnerRef::from_stored(
+                &serde_json::from_str(raw).map_err(|_| CoreError::storage("invalid plan owner"))?,
+            ),
+            None if kind == "document" => OwnerRef::Workspace,
+            None => OwnerRef::Unknown,
+        };
+        let access_via = if id == &key {
+            AccessVia::Root
+        } else if kind == "document" {
+            AccessVia::DocumentTask
+        } else {
+            AccessVia::LinkedContext
+        };
+        let context = ReadContext {
+            root_ref: root.clone(),
+            owner_ref: owner,
+            is_foreign: owner.is_foreign(auth.user_principal().map(|u| u.as_uuid())),
+            access_via,
+        };
+        let row = json!({"id":id,"kind":kind,"title":title,"body":body,"read_context":context});
+        let more = index + 1 < rows.len();
+        let cursor = more.then(|| json!([root, id]).to_string());
+        let candidate = json!({"items":[],"next_cursor":cursor,"has_more":more});
+        size += row.to_string().len() + usize::from(index > 0);
+        if size + candidate.to_string().len() > budget {
+            if items.is_empty() {
+                return Err(CoreError::validation("first context item exceeds budget").into());
+            }
+            break;
+        }
+        items.push(row);
+        page = candidate;
+    }
+    page["items"] = Value::Array(items);
+    Ok(Json(page).into_response())
+}
+
 pub async fn context(
     auth: axum::Extension<AuthContext>,
     State(state): State<AppState>,
@@ -143,6 +254,9 @@ pub async fn context(
     auth.require(Capability::TaskRead)
         .map_err(ApiError::from_missing_cap)?;
     let node_id = resolve_node_id(&q.node)?;
+    if q.view.as_deref() == Some("linked") {
+        return linked_context(&state, &auth, &node_id, &q).await;
+    }
     let limit = default_limit(q.limit);
     let _graph_guard = state.current_workspace_graph()
         .await
@@ -177,16 +291,17 @@ pub async fn context(
         let mut items = Vec::new();
         let mut items_bytes = 0;
         for (idx, item) in rows.iter().take(limit as usize).enumerate() {
-            let owner = &item.node.metadata["owner"];
-            let owner_id = owner
-                .get("id")
-                .and_then(|v| v.as_str())
-                .and_then(|s| s.parse::<daruma_shared::AgentId>().ok());
+            // The Task graph projection labels the creation-event actor as owner.
+            let owner = if item.node.kind == "Plan" {
+                daruma_api_dto::query::OwnerRef::from_stored(&item.node.metadata["owner"])
+            } else {
+                daruma_api_dto::query::OwnerRef::Unknown
+            };
             let row = serde_json::json!({
                 "id":item.node.id, "kind":item.node.kind,"title":item.node.title,
                 "source_id":item.node.source_id, "project_id":item.node.project_id,
                 "status":item.node.metadata["status"], "priority":item.node.metadata["priority"],
-                "owner_ref":owner, "is_foreign":owner_id.zip(auth.actor().principal_id()).map(|(owner, caller)| owner != caller),
+                "owner_ref":owner, "is_foreign":owner.is_foreign(auth.user_principal().map(|id| id.as_uuid())),
                 "provenance":{"from_id":item.edge.from_id,"to_id":item.edge.to_id,"kind":item.edge.kind,
                               "source_event_seq":item.edge.source_event_seq}
             });

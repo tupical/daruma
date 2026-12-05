@@ -30,13 +30,20 @@ impl DocumentRepo {
 
     /// Fetch a document by id; `None` if not found.
     pub async fn get(&self, id: DocumentId) -> Result<Option<Document>> {
+        Self::get_on(&self.pool, id).await
+    }
+
+    pub async fn get_on<'e>(
+        executor: impl sqlx::SqliteExecutor<'e>,
+        id: DocumentId,
+    ) -> Result<Option<Document>> {
         let row = sqlx::query(
             "SELECT id, project_id, kind, title, content, created_at, updated_at, archived_at, \
              last_read_at, last_read_by, read_count, status, task_id, trigger_kind, consumer \
              FROM documents WHERE id = ?",
         )
         .bind(id.to_string())
-        .fetch_optional(&self.pool)
+        .fetch_optional(executor)
         .await
         .map_err(|e| CoreError::storage(e.to_string()))?;
 
@@ -447,17 +454,7 @@ async fn get_document_tx(
     tx: &mut Transaction<'_, Sqlite>,
     id: DocumentId,
 ) -> Result<Option<Document>> {
-    let row = sqlx::query(
-        "SELECT id, project_id, kind, title, content, created_at, updated_at, archived_at, \
-         last_read_at, last_read_by, read_count, status, task_id, trigger_kind, consumer \
-         FROM documents WHERE id = ?",
-    )
-    .bind(id.to_string())
-    .fetch_optional(&mut **tx)
-    .await
-    .map_err(|e| CoreError::storage(e.to_string()))?;
-
-    row.as_ref().map(row_to_document).transpose()
+    DocumentRepo::get_on(&mut **tx, id).await
 }
 
 async fn insert_document_version(

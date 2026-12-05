@@ -8,9 +8,7 @@ use axum::{
 };
 
 fn denied() -> ApiError {
-    ApiError::from(CoreError::forbidden(
-        "this operation requires workspace-wide access",
-    ))
+    project_access_denied()
 }
 
 pub(super) async fn guard(State(state): State<AppState>, req: Request, next: Next) -> Response {
@@ -38,6 +36,11 @@ async fn check(state: &AppState, auth: &AuthContext, req: Request) -> Result<Req
     match parts.as_slice() {
         // Each collection handler filters before pagination. MCP re-enters REST.
         ["mcp"] => return Ok(req),
+        ["workspacegraph", "context"] if read => {
+            let Query(q) = Query::<workspacegraph::ContextQuery>::try_from_uri(req.uri()).map_err(|_| denied())?;
+            if q.view.as_deref() != Some("linked") { return Err(denied()); }
+            return Ok(req);
+        }
         ["query"] if req.method() == Method::POST => return Ok(req),
         ["tasks" | "projects" | "plans" | "search" | "repo-scopes"] if read => return Ok(req),
         // These handlers resolve the stored project before reading or writing.
@@ -50,11 +53,21 @@ async fn check(state: &AppState, auth: &AuthContext, req: Request) -> Result<Req
             }
             return Ok(req);
         }
-        ["tasks", id] if read => task(state, auth, parse_id(id.to_string(), "task")?).await?,
-        ["tasks", id, "comments" | "can_start" | "plans"] if read => {
-            task(state, auth, parse_id(id.to_string(), "task")?).await?;
+        // Task detail checks the stored root before returning it and its claim.
+        ["tasks", _] | ["tasks", _, "comments" | "plans"] if read => return Ok(req),
+        ["tasks", id, "can_start"] if read => {
+            if auth.require(Capability::TaskRelationRead).is_ok() {
+                let id = parse_id(id.to_string(), "task")?;
+                let root = state.tasks.get(id).await.map_err(ApiError::from)?.ok_or_else(denied)?;
+                require_project_scope(auth, root.project_id)?;
+            } else {
+                task(state, auth, parse_id(id.to_string(), "task")?).await?;
+            }
         }
-        ["plans", id] if read => plan(state, auth, parse_id(id.to_string(), "plan")?).await?,
+        ["plans", id] if read => {
+            let Query(q) = Query::<ContextRootQuery>::try_from_uri(req.uri()).map_err(|_| denied())?;
+            if q.root_task_id.is_none() { plan(state, auth, parse_id(id.to_string(), "plan")?).await?; }
+        }
         ["plans", id, "progress" | "graph" | "fanout" | "next-task" | "runs"] if read => {
             plan(state, auth, parse_id(id.to_string(), "plan")?).await?;
         }
@@ -73,15 +86,7 @@ async fn check(state: &AppState, auth: &AuthContext, req: Request) -> Result<Req
         ["runs", id] | ["runs", id, "timeline" | "notes"] if read => {
             run(state, auth, parse_id(id.to_string(), "run")?).await?
         }
-        ["documents", id] if read => {
-            let doc = state
-                .documents
-                .get(parse_id(id.to_string(), "document")?)
-                .await
-                .map_err(ApiError::from)?
-                .ok_or_else(denied)?;
-            require_project_scope(auth, Some(doc.project_id))?;
-        }
+        ["documents", _] if read => return Ok(req),
         ["plans", id] if req.method() == Method::PATCH => {
             let id = parse_id(id.to_string(), "plan")?;
             let (req, body) = read_body::<UpdatePlanBody>(req).await?;

@@ -90,6 +90,20 @@ async fn plan_next_task_accepts_plan_id_alias_and_optional_run_id() {
 }
 
 #[tokio::test]
+async fn null_context_root_uses_the_ordinary_read_route() {
+    for (tool, mut args) in [
+        ("daruma_get", json!({"id":"tsk_1"})),
+        ("daruma_search", json!({"query":"needle","project_id":"prj_1"})),
+        ("daruma_plan_get", json!({"id":"pln_1","view":"detail"})),
+        ("daruma_doc_get", json!({"document_id":"doc_1"})),
+    ] {
+        let ordinary = path_of(tool, args.clone()).await;
+        args["root_task_id"] = Value::Null;
+        assert_eq!(path_of(tool, args).await, ordinary, "{tool}");
+    }
+}
+
+#[tokio::test]
 async fn plan_progress_accepts_id_alias() {
     assert_eq!(
         path_of("daruma_plan_progress", json!({"id": "pln_1"})).await,

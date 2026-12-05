@@ -122,7 +122,7 @@ fn selected_assignment_is_a_typed_logical_reference() {
 #[test]
 fn provenance_and_read_grant_are_output_only() {
     let id = "00000000-0000-0000-0000-000000000001";
-    let context = serde_json::json!({"owner_ref":id,"root_ref":{"task":id},"is_foreign":true,"access_via":"plan_membership"});
+    let context = serde_json::json!({"owner_ref":{"kind":"user","id":id},"root_ref":{"task":id},"is_foreign":true,"access_via":"plan_membership"});
     let row = serde_json::json!({"read_context":context,"source_event_id":null,"revision":id});
     assert_eq!(
         serde_json::to_value(serde_json::from_value::<TaskRow>(row.clone()).unwrap()).unwrap(),
@@ -130,4 +130,29 @@ fn provenance_and_read_grant_are_output_only() {
     );
     let forged = serde_json::json!({"query_version":1,"resource":"tasks","scope":{"all_visible":true},"read_context":context});
     assert!(serde_json::from_value::<daruma_api_dto::query::QueryRequest>(forged).is_err());
+}
+
+#[test]
+fn owner_comparison_requires_two_user_uuids() {
+    use daruma_api_dto::query::OwnerRef;
+    use serde_json::json;
+    let id = "00000000-0000-0000-0000-000000000001"
+        .parse::<uuid::Uuid>()
+        .unwrap();
+    for (stored, expected) in [
+        (json!({"kind":"user","id":id}), OwnerRef::User { id }),
+        (json!({"kind":"user"}), OwnerRef::Unknown),
+        (json!({"kind":"user","id":"legacy"}), OwnerRef::Unknown),
+        (json!({"kind":"agent","id":id}), OwnerRef::Unknown),
+        (json!({"kind":"workspace"}), OwnerRef::Workspace),
+    ] {
+        let owner = OwnerRef::from_stored(&stored);
+        assert_eq!(owner, expected);
+        assert_eq!(owner.is_foreign(None), None);
+        assert_eq!(
+            owner.is_foreign(Some(id)),
+            matches!(owner, OwnerRef::User { .. }).then_some(false)
+        );
+    }
+    assert!(serde_json::from_value::<OwnerRef>(json!({"kind":"user","id":"legacy"})).is_err());
 }

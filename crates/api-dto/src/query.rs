@@ -554,6 +554,7 @@ pub struct PlanProjection {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum PlanField {
+    Description,
     ReadContext,
     Id,
     ProjectId,
@@ -681,9 +682,39 @@ pub enum QueryConsistency {
 #[serde(deny_unknown_fields)]
 pub struct ReadContext {
     pub root_ref: RootRef,
-    pub owner_ref: uuid::Uuid,
-    pub is_foreign: bool,
+    pub owner_ref: OwnerRef,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub is_foreign: Option<bool>,
     pub access_via: AccessVia,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum OwnerRef {
+    User { id: uuid::Uuid },
+    Workspace,
+    Unknown,
+}
+
+impl OwnerRef {
+    pub fn from_stored(owner: &serde_json::Value) -> Self {
+        match owner["kind"].as_str() {
+            Some("workspace") => Self::Workspace,
+            Some("user") => owner["id"]
+                .as_str()
+                .and_then(|id| id.parse().ok())
+                .map(|id| Self::User { id })
+                .unwrap_or(Self::Unknown),
+            _ => Self::Unknown,
+        }
+    }
+
+    pub fn is_foreign(self, caller: Option<uuid::Uuid>) -> Option<bool> {
+        match self {
+            Self::User { id } => caller.map(|caller| caller != id),
+            Self::Workspace | Self::Unknown => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -698,6 +729,10 @@ pub enum RootRef {
 pub enum AccessVia {
     Root,
     PlanMembership,
+    PlanKnowledge,
+    KnowledgeIncident,
+    DocumentTask,
+    LinkedContext,
     Dependency,
 }
 
@@ -828,6 +863,12 @@ pub struct TaskRow {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct PlanRow {
+    #[serde(
+        default,
+        deserialize_with = "selected",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub description: Option<String>,
     #[serde(
         default,
         deserialize_with = "selected",

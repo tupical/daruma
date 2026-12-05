@@ -452,12 +452,23 @@ async fn historical_foreign_blocker_does_not_hide_own_work_but_history_stays_pri
     )
     .await
     .0;
-    assert_eq!(
-        json_get(h.router.clone(), &token, &format!("/v1/tasks/{task}"))
-            .await
-            .0,
-        StatusCode::FORBIDDEN
-    );
+    let (s, body) = json_get(h.router.clone(), &token, &format!("/v1/tasks/{task}")).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(body["id"], task);
+    assert!(!body.to_string().contains(&foreign));
+    let (s, _) = json_get(
+        h.router.clone(),
+        &token,
+        &format!("/v1/tasks/{task}/comments"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let hidden = json_get(h.router.clone(), &token, &format!("/v1/tasks/{foreign}")).await;
+    let missing = daruma_shared::TaskId::new();
+    let absent = json_get(h.router.clone(), &token, &format!("/v1/tasks/{missing}")).await;
+    assert_eq!(hidden.0, StatusCode::FORBIDDEN);
+    assert_eq!(hidden, absent);
+
     let (s, body) = json_post(
         h.router.clone(),
         &h.admin_token,
@@ -698,4 +709,208 @@ async fn query_contract_dependencies_and_assignment_are_distinct() {
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{error}");
     assert!(!error.to_string().contains("Run tournament"));
+}
+
+#[tokio::test]
+async fn included_plan_marks_its_owner_relative_to_the_authenticated_caller() {
+    let h = test_app().await;
+    let project = create_project(&h, "Shared").await;
+    let (token, owner) = mint_pat(
+        &h.auth_store(),
+        [Capability::TaskRead, Capability::PlanRead].into(),
+        ProjectFilter::Only {
+            projects: vec![project.parse().unwrap()],
+        },
+    )
+    .await;
+    let colleague = token_for(&h, &project).await;
+    let (status, events) = json_post(
+        h.router.clone(),
+        &h.admin_token,
+        "/v1/commands",
+        &json!({"command":{"type":"materialize_plan",
+            "plan":{"project_id":project,"title":"Release","owner":{"kind":"user","id":owner}},
+            "tasks":[{"title":"Smoke test"}]}})
+        .to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{events}");
+    let task = created_id(&events, "task_created", "task");
+    let q = json!({"query_version":1,"resource":"tasks","scope":{"project_ids":[project]},
+        "select":["id"],"include":{"plans":{"select":["title","read_context"]}}});
+    for (caller, foreign) in [(&token, false), (&colleague, true)] {
+        let (status, page) = json_post(h.router.clone(), caller, "/v1/query", &q.to_string()).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(
+            page["items"],
+            json!([{"id":task, "plans":[{"title":"Release",
+                "read_context":{"root_ref":{"task":task},"access_via":"plan_membership","owner_ref":{"kind":"user","id":owner},"is_foreign":foreign}
+            }]}])
+        );
+    }
+
+    let (bot, _) = common::mint_with_caps(
+        &h.auth_store(),
+        daruma_auth::TokenKind::Bot,
+        [Capability::TaskRead, Capability::PlanRead].into(),
+    )
+    .await;
+    let (status, page) = json_post(h.router.clone(), &bot, "/v1/query", &q.to_string()).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let context = &page["items"][0]["plans"][0]["read_context"];
+    assert_eq!(context["owner_ref"], json!({"kind":"user","id":owner}));
+    assert_eq!(context.get("is_foreign"), Some(&Value::Null));
+
+    let plan = created_id(&events, "plan_created", "plan");
+    for (stored, kind) in [
+        ("user", "unknown"),
+        ("workspace", "workspace"),
+        ("system", "unknown"),
+    ] {
+        sqlx::query("UPDATE plans SET owner_json=? WHERE id=?")
+            .bind(json!({"kind":stored}).to_string())
+            .bind(plan.parse::<daruma_shared::PlanId>().unwrap().to_string())
+            .execute(&h.pool)
+            .await
+            .unwrap();
+        let (status, page) = json_post(h.router.clone(), &token, "/v1/query", &q.to_string()).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let context = &page["items"][0]["plans"][0]["read_context"];
+        assert_eq!(context["owner_ref"], json!({"kind":kind}));
+        assert_eq!(context.get("is_foreign"), Some(&Value::Null));
+    }
+    let mut titles = q;
+    titles["include"]["plans"]["select"] = json!(["title"]);
+    let (status, page) =
+        json_post(h.router.clone(), &token, "/v1/query", &titles.to_string()).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["items"][0]["plans"], json!([{"title":"Release"}]));
+}
+
+#[tokio::test]
+async fn anchored_readers_expose_only_content_attached_to_the_readable_task() {
+    let h = test_app().await;
+    let a = create_project(&h, "A").await;
+    let b = create_project(&h, "B").await;
+    let root = create_task(&h, &a, "Review").await;
+    let hidden = create_task(&h, &b, "Private blocker").await;
+    let plan = create_plan(&h, &b, "Match context").await;
+    let token = mint_pat(
+        &h.auth_store(),
+        [
+            Capability::TaskRead,
+            Capability::PlanRead,
+            Capability::DocumentRead,
+            Capability::TaskRelationRead,
+        ]
+        .into(),
+        ProjectFilter::Only {
+            projects: vec![a.parse().unwrap()],
+        },
+    )
+    .await
+    .0;
+    let attach = json!({"task_id":root}).to_string();
+    let membership = format!("/v1/plans/{plan}/tasks");
+    assert_eq!(
+        json_post(h.router.clone(), &token, &membership, &attach)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert!(
+        json_post(h.router.clone(), &h.admin_token, &membership, &attach)
+            .await
+            .0
+            .is_success()
+    );
+    let (s, plans) = json_get(h.router.clone(), &token, &format!("/v1/tasks/{root}/plans")).await;
+    assert_eq!(s, StatusCode::OK, "{plans}");
+    assert!(ids(&plans).contains(&plan));
+    for (suffix, found) in [
+        (format!("&root_task_id={root}"), true),
+        (String::new(), false),
+    ] {
+        let (s, hits) = json_get(
+            h.router.clone(),
+            &token,
+            &format!("/v1/search?scope=plans&query=Match{suffix}"),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{hits}");
+        assert_eq!(!hits.as_array().unwrap().is_empty(), found);
+    }
+    let (s, detail) = json_get(
+        h.router.clone(),
+        &token,
+        &format!("/v1/plans/{plan}?root_task_id=tsk_{root}"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{detail}");
+    assert_eq!(detail["plan"]["id"], plan);
+    assert_eq!(
+        detail["read_context"]["owner_ref"],
+        json!({"kind":"unknown"})
+    );
+    let text = "Full markdown.\n\nSecond paragraph.";
+    let (s,created) = json_post(h.router.clone(),&h.admin_token,"/v1/documents",
+        &json!({"new_doc":{"kind":"interview","project_id":b,"task_id":root,"title":"Interview","content":text}}).to_string()).await;
+    assert_eq!(s, StatusCode::CREATED, "{created}");
+    let path = format!(
+        "/v1/documents/{}",
+        created["data"]["document_id"].as_str().unwrap()
+    );
+    let (s, doc) = json_get(
+        h.router.clone(),
+        &token,
+        &format!("{path}?root_task_id={root}"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{doc}");
+    assert_eq!(doc["document"]["content"], text);
+    assert_eq!(doc["read_context"]["root_ref"]["task"], root);
+    for other in [path.clone(), format!("{path}?root_task_id={hidden}")] {
+        assert_eq!(
+            json_get(h.router.clone(), &token, &other).await.0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    let (s, linked) = json_post(
+        h.router.clone(),
+        &h.admin_token,
+        "/v1/commands",
+        &json!({"command":{"type":"link_tasks","from":hidden,"to":root,"kind":"blocks"}})
+            .to_string(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{linked}");
+    let (s, start) = json_get(
+        h.router.clone(),
+        &token,
+        &format!("/v1/tasks/{root}/can_start"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{start}");
+    assert_eq!(start["blockers"][0]["task_id"], hidden);
+    let (s, linked) = json_get(
+        h.router.clone(),
+        &token,
+        &format!("/v1/tasks/{hidden}?root_task_id={root}"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{linked}");
+    assert_eq!(linked["id"], hidden);
+    let graph = format!("/v1/workspacegraph/context?node_id=task:{root}&view=linked");
+    let (s, page) = json_get(h.router.clone(), &token, &graph).await;
+    assert_eq!(s, StatusCode::OK, "{page}");
+    let items = page["items"].as_array().unwrap();
+    assert_eq!(items.len(), 4, "{page}");
+    assert!(items.iter().any(|row| row["body"] == text));
+    let (s, _) = json_get(
+        h.router.clone(),
+        &token,
+        &format!("/v1/workspacegraph/context?node_id=task:{hidden}&view=linked"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
 }
