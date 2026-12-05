@@ -384,7 +384,15 @@ async fn blocked_rule_keeps_status_and_lets_the_write_through() {
     assert_eq!(r["warnings"][0]["code"], "implicit_status_blocked", "{r}");
     assert_eq!(status_of(&app, &task).await, "todo");
 
+    let uri = format!("/v1/tasks/{task}/comments");
+    let keyed =
+        json!({"kind":"intent", "body":"another intent", "client_command_id":uuid::Uuid::new_v4()});
+    let first = post(&app, &app.admin_token, &uri, keyed.clone()).await;
+    assert_eq!(first.0, StatusCode::CREATED);
+    assert_eq!(first.1["warnings"], c["warnings"]);
     gate.block_before_start.store(false, Ordering::SeqCst);
+    assert_eq!(post(&app, &app.admin_token, &uri, keyed).await, first);
+    assert_eq!(status_of(&app, &task).await, "todo");
     comment(&app, &app.admin_token, &task, "progress").await;
     assert_eq!(status_of(&app, &task).await, "in_progress");
 }

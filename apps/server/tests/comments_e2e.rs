@@ -294,3 +294,175 @@ async fn comment_kind_default_is_none_and_research_round_trips() {
         "one comment must have kind=research, got: {kinds:?}"
     );
 }
+
+#[tokio::test]
+async fn keyed_intent_rolls_back_partial_writes_and_replays_the_original_response() {
+    use serde_json::json;
+    // The child exits inside the SQLite trigger, before Rust can unwind or roll back.
+    if let Ok(path) = std::env::var("IDEM_TEST_CRASH_DB") {
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(path)
+            .collation("intent_test_crash", |_, _| std::process::exit(86));
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap();
+        let child = common::TestAppBuilder::default()
+            .build_with_pool(pool)
+            .await;
+        let trigger = format!(
+            "CREATE TEMP TRIGGER fail {} BEGIN SELECT 'a' COLLATE intent_test_crash = 'b'; END",
+            std::env::var("IDEM_TEST_TRIGGER").unwrap()
+        );
+        sqlx::query(&trigger).execute(&child.pool).await.unwrap();
+        post_json(
+            child.router,
+            &std::env::var("IDEM_TEST_TOKEN").unwrap(),
+            &std::env::var("IDEM_TEST_URI").unwrap(),
+            &std::env::var("IDEM_TEST_ARGS").unwrap(),
+        )
+        .await;
+        panic!("crash point was not reached");
+    }
+    let path = std::env::temp_dir().join(format!("intent-crash-{}.sqlite", uuid::Uuid::new_v4()));
+    let db = daruma_storage::Db::open(path.to_str().unwrap())
+        .await
+        .unwrap();
+    let h = common::TestAppBuilder::default().build_with_db(db).await;
+    let create = || {
+        post_json(
+            h.router.clone(),
+            &h.admin_token,
+            "/v1/commands",
+            r#"{"command":{"type":"create_task","task":{"title":"intent","status":"todo"}}}"#,
+        )
+    };
+    let task = create().await.1["data"][0]["payload"]["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let other = create().await.1["data"][0]["payload"]["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let url = format!("/v1/tasks/{task}/comments");
+    let key = uuid::Uuid::new_v4();
+    let args = json!({"body":" working ", "kind":"intent","client_command_id":key});
+    let post = |body: String| {
+        let uri = url.clone();
+        let token = h.admin_token.clone();
+        let router = h.router.clone();
+        async move { post_json(router, &token, &uri, &body).await }
+    };
+    let journal = || async {
+        sqlx::query_scalar::<_, String>("SELECT kind FROM events ORDER BY seq")
+            .fetch_all(&h.pool)
+            .await
+            .unwrap()
+    };
+    let before = journal().await;
+    for trigger in [
+        "BEFORE UPDATE OF status ON tasks WHEN NEW.status='in_progress'",
+        "BEFORE INSERT ON materialize_receipts",
+    ] {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "keyed_intent_rolls_back_partial_writes_and_replays_the_original_response",
+            ])
+            .env("IDEM_TEST_CRASH_DB", &path)
+            .env("IDEM_TEST_TRIGGER", trigger)
+            .env("IDEM_TEST_TOKEN", &h.admin_token)
+            .env("IDEM_TEST_URI", &url)
+            .env("IDEM_TEST_ARGS", args.to_string())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(86));
+        assert_eq!(journal().await, before);
+        assert_eq!(
+            get_json(h.router.clone(), &h.admin_token, &url).await.1,
+            json!([])
+        );
+    }
+    let first = post(args.to_string()).await;
+    assert_eq!(first.0, StatusCode::CREATED, "{first:?}");
+    assert_eq!(first.1["body"], "working");
+    let after = journal().await;
+    let mut normalized = args.clone();
+    normalized["body"] = json!("working");
+    assert_eq!(post(normalized.to_string()).await, first);
+    let ttl: i64 = sqlx::query_scalar(
+        "SELECT expires_at-unixepoch() FROM materialize_receipts WHERE client_command_id=?",
+    )
+    .bind(key.to_string())
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert!((604790..=604800).contains(&ttl));
+    for field in ["parent_id", "id"] {
+        let mut different = normalized.clone();
+        different[field] = json!(uuid::Uuid::new_v4());
+        assert_eq!(post(different.to_string()).await.0, StatusCode::CONFLICT);
+    }
+    let mut progress = normalized.clone();
+    progress["kind"] = json!("progress");
+    assert!(post(progress.to_string()).await.0.is_client_error());
+    normalized["body"] = json!("changed");
+    assert_eq!(post(normalized.to_string()).await.0, StatusCode::CONFLICT);
+    let other_url = format!("/v1/tasks/{other}/comments");
+    assert_eq!(
+        post_json(
+            h.router.clone(),
+            &h.admin_token,
+            &other_url,
+            &args.to_string()
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    for invalid in [json!(""), json!("not-a-uuid"), json!(123)] {
+        let mut request = args.clone();
+        request["client_command_id"] = invalid;
+        assert!(post(request.to_string()).await.0.is_client_error());
+    }
+    let legacy = uuid::Uuid::new_v4();
+    sqlx::query("INSERT INTO processed_command_ids VALUES(?,?,1,datetime('now'))")
+        .bind(legacy.to_string())
+        .bind(uuid::Uuid::new_v4().to_string())
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    normalized["client_command_id"] = json!(legacy);
+    assert_eq!(post(normalized.to_string()).await.0, StatusCode::CONFLICT);
+    assert_eq!(journal().await, after);
+    let unkeyed = r#"{"body":"working","kind":"intent"}"#;
+    assert_eq!(
+        post_json(h.router.clone(), &h.admin_token, &other_url, unkeyed)
+            .await
+            .0,
+        StatusCode::CREATED
+    );
+    let control = journal().await;
+    assert_eq!(&after[before.len()..], &control[after.len()..]);
+    let mut next = args;
+    next["client_command_id"] = json!(uuid::Uuid::new_v4());
+    let second = post(next.to_string()).await;
+    assert_eq!(second.0, StatusCode::CREATED);
+    assert_ne!(first.1["id"], second.1["id"]);
+    let settled = journal().await;
+    assert_eq!(post(next.to_string()).await, second);
+    assert_eq!(journal().await, settled);
+    assert_eq!(settled.len() - control.len(), 2);
+    for kind in ["intent", "outcome"] {
+        let request = json!({"body":"working","kind":kind,"client_command_id":null});
+        let first = post(request.to_string()).await;
+        let second = post(request.to_string()).await;
+        assert_eq!(first.0, StatusCode::CREATED);
+        assert_eq!(second.0, StatusCode::CREATED);
+        assert_ne!(first.1["id"], second.1["id"]);
+    }
+    h.pool.close().await;
+    std::fs::remove_file(path).unwrap();
+}

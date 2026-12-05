@@ -362,7 +362,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         tool(
             "daruma_comment",
             "Comment on task",
-            "Add a comment to a task. Optional semantic `kind`, exactly one of intent/progress/outcome/blocker/research (handoff/summary → outcome, note/update → progress; other values are rejected). intent/progress: todo→in_progress; outcome: →in_review.",
+            "Comment. intent/progress: todo→in_progress; outcome: →in_review. Use outcome for handoff/summary, progress for note/update. Intent UUID replays for 7 days.",
             with_id_alias(schema_comment(), "task_id", "id"),
             Dom::Tasks, D, E, Ann::Write,
         ),
@@ -1832,6 +1832,7 @@ async fn dispatch_tool(client: &ApiClient, name: &str, arguments: Value) -> anyh
         "daruma_plan_materialize" => {
             let key = args
                 .get("client_command_id")
+                .filter(|v| !v.is_null())
                 .map(|v| serde_json::from_value::<uuid::Uuid>(v.clone()))
                 .transpose()?;
             let claim = args
@@ -2565,6 +2566,13 @@ async fn dispatch_tool(client: &ApiClient, name: &str, arguments: Value) -> anyh
             if let Some(kind_raw) = args.get("kind").and_then(|v| v.as_str()) {
                 let normalised = normalise_comment_kind(kind_raw)?;
                 body_json["kind"] = json!(normalised);
+            }
+            if let Some(value) = args.get("client_command_id").filter(|v| !v.is_null()) {
+                let key: uuid::Uuid = serde_json::from_value(value.clone())?;
+                if body_json["kind"] != "intent" {
+                    anyhow::bail!("client_command_id requires kind=intent");
+                }
+                body_json["client_command_id"] = json!(key);
             }
             client
                 .post_json(&format!("/v1/tasks/{task_id}/comments"), body_json)
@@ -4504,6 +4512,7 @@ fn schema_comment() -> Value {
         "properties": {
             "task_id": {"type":"string"},
             "body": {"type":"string"},
+            "client_command_id": {"type":"string","format":"uuid"},
             // §3.8.8: optional semantic classification. Canonical form is
             // snake_case; the server is lenient about case.
             "kind": {

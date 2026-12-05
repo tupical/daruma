@@ -170,6 +170,12 @@ work invisible:
 | `daruma_claim`, `daruma_comment kind=intent\|progress`, `daruma_run_start_step`, task-scoped evidence, `git_context` attached via `daruma_update` | `todo` | `in_progress` |
 | `daruma_comment kind=outcome` | `todo`, `in_progress` | `in_review` |
 
+For `daruma_comment(kind=intent)` or `POST /v1/tasks/{task_id}/comments`, persist a fresh
+`client_command_id` UUID with the arguments before sending. Within seven days, a retry
+by the same principal and logical agent in the same project returns the original comment
+and warnings (HTTP 201). Reusing the key for another task or changed arguments in that
+scope returns HTTP 409. Omit the field or pass JSON `null` for an ordinary write.
+
 `kind=blocker`, `kind=research` and plain comments move nothing; neither does
 any write on another status (`inbox`, `in_review`, terminal). The move is the
 same `SetStatus … force` as drain: relation blockers are acknowledged,

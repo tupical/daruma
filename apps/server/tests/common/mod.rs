@@ -128,11 +128,16 @@ impl TestAppBuilder {
     }
 
     pub async fn build(self) -> TestApp {
-        init_crypto();
+        self.build_with_db(Db::memory().await.unwrap()).await
+    }
 
-        let db = Db::memory().await.unwrap();
+    pub async fn build_with_db(self, db: Db) -> TestApp {
         db.migrate().await.unwrap();
-        let pool = db.pool().clone();
+        self.build_with_pool(db.pool().clone()).await
+    }
+
+    pub async fn build_with_pool(self, pool: sqlx::SqlitePool) -> TestApp {
+        init_crypto();
 
         let store: Arc<dyn EventStore> = Arc::new(SqliteEventStore::new(pool.clone()));
         let tasks = Arc::new(TaskRepo::new(pool.clone()));
@@ -166,7 +171,7 @@ impl TestAppBuilder {
         let entity_versions = Arc::new(EntityVersionRepo::new(pool.clone()));
         let tenant_quotas = Arc::new(TenantQuotaRepo::new(pool.clone()));
         let relations = Arc::new(RelationRepo::new(pool.clone()));
-        let snapshots = Arc::new(daruma_storage::SnapshotRepo::new(pool));
+        let snapshots = Arc::new(daruma_storage::SnapshotRepo::new(pool.clone()));
         let auth_store: Arc<dyn TokenStore> = tokens.clone();
         let webhook_store: Arc<dyn WebhookStore> = webhooks.clone();
 
@@ -287,7 +292,7 @@ impl TestAppBuilder {
         let router = router(state.clone());
 
         TestApp {
-            pool: db.pool().clone(),
+            pool,
             router,
             state,
             bus,

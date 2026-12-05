@@ -207,25 +207,8 @@ impl DocumentRepo {
                 at,
             } => {
                 let mut tx = self.begin_tx().await?;
-                if let Some(mut doc) = get_document_tx(&mut tx, *document_id).await? {
-                    let before = document_value(&doc)?;
-                    doc.content = if doc.content.is_empty() {
-                        append.clone()
-                    } else {
-                        format!("{}{APPEND_SEPARATOR}{append}", doc.content)
-                    };
-                    doc.updated_at = *at;
-                    let after = document_value(&doc)?;
-                    self.upsert_document_tx(&mut tx, &doc).await?;
-                    insert_document_version(
-                        &mut tx,
-                        envelope,
-                        *document_id,
-                        Some(before),
-                        Some(after),
-                    )
+                self.append_content_tx(&mut tx, envelope, *document_id, append, *at)
                     .await?;
-                }
                 tx.commit()
                     .await
                     .map_err(|e| CoreError::storage(e.to_string()))?;
@@ -341,6 +324,29 @@ impl DocumentRepo {
     }
 
     // ── private helpers ───────────────────────────────────────────────────────
+
+    pub async fn append_content_tx(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        envelope: &EventEnvelope,
+        document_id: daruma_shared::DocumentId,
+        append: &str,
+        at: daruma_shared::Timestamp,
+    ) -> Result<()> {
+        if let Some(mut doc) = get_document_tx(tx, document_id).await? {
+            let before = document_value(&doc)?;
+            doc.content = if doc.content.is_empty() {
+                append.to_owned()
+            } else {
+                format!("{}{APPEND_SEPARATOR}{append}", doc.content)
+            };
+            doc.updated_at = at;
+            let after = document_value(&doc)?;
+            self.upsert_document_tx(tx, &doc).await?;
+            insert_document_version(tx, envelope, document_id, Some(before), Some(after)).await?;
+        }
+        Ok(())
+    }
 
     async fn begin_tx(&self) -> Result<Transaction<'_, Sqlite>> {
         self.pool

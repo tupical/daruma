@@ -4301,6 +4301,29 @@ struct CommandRequest {
     client_command_id: Option<uuid::Uuid>,
 }
 
+fn mutation_key(
+    auth: &AuthContext,
+    project: Option<ProjectId>,
+    id: uuid::Uuid,
+    command: &Command,
+) -> Result<daruma_core::handler::MaterializeKey, ApiError> {
+    use sha2::{Digest, Sha256};
+    let mut payload = serde_json::to_value(command).map_err(|e| CoreError::serde(e.to_string()))?;
+    payload.sort_all_objects();
+    Ok(daruma_core::handler::MaterializeKey {
+        id,
+        scope: json!([
+            auth.tenant_id,
+            auth.token_kind,
+            auth.actor().principal_id(),
+            daruma_events::envelope::current_logical_agent(),
+            project
+        ])
+        .to_string(),
+        fingerprint: hex::encode(Sha256::digest(payload.to_string())),
+    })
+}
+
 async fn dispatch_command(
     auth: axum::Extension<AuthContext>,
     State(state): State<AppState>,
@@ -4322,7 +4345,6 @@ async fn dispatch_command(
             .map_err(ApiError::from_missing_cap)?;
     }
     if let (Some(id), Command::MaterializePlan { plan, plan_id, .. }) = (ccid, &envelope.command) {
-        use sha2::{Digest, Sha256};
         if !auth.scope.projects.allows(Some(plan.project_id)) {
             return Err(CoreError::forbidden("materialize project outside token scope").into());
         }
@@ -4336,22 +4358,7 @@ async fn dispatch_command(
                 return Err(CoreError::forbidden("materialize project mismatch").into());
             }
         }
-        let mut payload =
-            serde_json::to_value(&envelope.command).map_err(|e| CoreError::serde(e.to_string()))?;
-        payload.sort_all_objects();
-        let actor = auth.actor();
-        let key = daruma_core::handler::MaterializeKey {
-            id,
-            scope: json!([
-                auth.tenant_id,
-                auth.token_kind,
-                actor.principal_id(),
-                daruma_events::envelope::current_logical_agent(),
-                plan.project_id
-            ])
-            .to_string(),
-            fingerprint: hex::encode(Sha256::digest(payload.to_string())),
-        };
+        let key = mutation_key(&auth, Some(plan.project_id), id, &envelope.command)?;
         let write_evidence = auth.scope.capabilities.has(Capability::ProjectWrite);
         if !write_evidence
             && matches!(&envelope.command, Command::MaterializePlan { tasks, .. } if tasks.iter().any(|t| !t.acceptance_criteria.is_empty()))
@@ -4365,7 +4372,7 @@ async fn dispatch_command(
             .handler()
             .materialize_with_key(
                 envelope.command,
-                actor,
+                auth.actor(),
                 auth.agent_id,
                 auth.scope.capabilities.has(Capability::Admin),
                 write_evidence,
@@ -5741,6 +5748,8 @@ async fn list_task_activity(
 #[derive(Deserialize)]
 struct AddCommentBody {
     #[serde(default)]
+    client_command_id: Option<uuid::Uuid>,
+    #[serde(default)]
     id: Option<CommentId>,
     body: String,
     #[serde(default)]
@@ -5770,20 +5779,40 @@ async fn add_comment(
     let new_comment = NewComment {
         id: body.id,
         task_id,
-        body: body.body,
+        body: body.body.trim().to_owned(),
         parent_id: body.parent_id,
         kind,
     };
-    let envs = state
-        .commands
-        .dispatch(
-            Command::AddComment {
-                comment: new_comment,
-            },
-            actor_from(&auth, None),
-        )
-        .await
-        .map_err(ApiError::from)?;
+    let command = Command::AddComment {
+        comment: new_comment,
+    };
+    let actor = actor_from(&auth, None);
+    let (envs, keyed_warnings) = if let Some(id) = body.client_command_id {
+        if kind != Some(CommentKind::Intent) {
+            return Err(CoreError::validation("client_command_id requires kind=intent").into());
+        }
+        let task = state
+            .tasks
+            .get(task_id)
+            .await?
+            .ok_or_else(|| CoreError::not_found(format!("task {task_id}")))?;
+        require_project_scope(&auth, task.project_id)?;
+        let key = mutation_key(&auth, task.project_id, id, &command)?;
+        let outcome = state
+            .commands
+            .handler()
+            .intent_with_key(
+                command,
+                actor,
+                &task,
+                auth.scope.capabilities.has(Capability::TaskWrite),
+                &key,
+            )
+            .await?;
+        (outcome.events, Some(outcome.warnings))
+    } else {
+        (state.commands.dispatch(command, actor).await?, None)
+    };
     let comment = envs
         .into_iter()
         .find_map(|e| {
@@ -5794,24 +5823,28 @@ async fn add_comment(
             }
         })
         .ok_or_else(|| ApiError::from(CoreError::storage("expected CommentAdded event")))?;
-    let warnings = match kind {
-        Some(CommentKind::Intent | CommentKind::Progress) => {
-            start_task_implicitly(&state, &auth, task_id).await
+    let warnings = if let Some(warnings) = keyed_warnings {
+        warnings
+    } else {
+        match kind {
+            Some(CommentKind::Intent | CommentKind::Progress) => {
+                start_task_implicitly(&state, &auth, task_id).await
+            }
+            Some(CommentKind::Outcome) => {
+                advance_task_implicitly(
+                    &state,
+                    &auth,
+                    task_id,
+                    &[
+                        daruma_domain::Status::Todo,
+                        daruma_domain::Status::InProgress,
+                    ],
+                    daruma_domain::Status::InReview,
+                )
+                .await
+            }
+            Some(CommentKind::Blocker | CommentKind::Research) | None => Vec::new(),
         }
-        Some(CommentKind::Outcome) => {
-            advance_task_implicitly(
-                &state,
-                &auth,
-                task_id,
-                &[
-                    daruma_domain::Status::Todo,
-                    daruma_domain::Status::InProgress,
-                ],
-                daruma_domain::Status::InReview,
-            )
-            .await
-        }
-        Some(CommentKind::Blocker | CommentKind::Research) | None => Vec::new(),
     };
     let mut response = serde_json::to_value(&comment)
         .map_err(|err| ApiError::from(CoreError::serde(err.to_string())))?;

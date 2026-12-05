@@ -144,10 +144,18 @@ pub async fn require_auth(
         }
     }
 
+    // A comment receipt can outlive a token or project grant revoked on another server.
+    let comment_write = req.method() == axum::http::Method::POST
+        && req
+            .extensions()
+            .get::<axum::extract::MatchedPath>()
+            .is_some_and(|route| route.as_str().ends_with("/tasks/{task_id}/comments"));
     let key = hash_bearer(header);
-    if let Some(ctx) = cache_lookup(&layer, &key) {
-        insert_auth_context(&mut req, ctx);
-        return next.run(req).await;
+    if !comment_write {
+        if let Some(ctx) = cache_lookup(&layer, &key) {
+            insert_auth_context(&mut req, ctx);
+            return next.run(req).await;
+        }
     }
 
     match verify_bearer(&layer.store, header).await {
@@ -156,7 +164,7 @@ pub async fn require_auth(
             render_auth_error(VerifyError::Revoked, &req)
         }
         Ok(ctx) => {
-            if ctx.device_id.is_none() {
+            if !comment_write && ctx.device_id.is_none() {
                 cache_store(&layer, key, ctx.clone());
             }
             insert_auth_context(&mut req, ctx);

@@ -372,6 +372,11 @@ async fn materialize_retries_replay_the_committed_batch() {
     let mut invalid = args.clone();
     invalid["tasks"][2]["title"] = json!(" ");
     assert_eq!(dispatch(&agent, name, invalid).await["isError"], true);
+    for invalid in [json!(""), json!("not-a-uuid"), json!(123)] {
+        let mut request = args.clone();
+        request["client_command_id"] = invalid;
+        assert_eq!(dispatch(&agent, name, request).await["isError"], true);
+    }
     let mut claimed = args.clone();
     claimed["claim"] = json!({});
     assert_eq!(dispatch(&agent, name, claimed).await["isError"], true);
@@ -496,7 +501,7 @@ async fn materialize_retries_replay_the_committed_batch() {
         member["task_ids"]
     );
     let mut legacy = args;
-    legacy.as_object_mut().unwrap().remove("client_command_id");
+    legacy["client_command_id"] = Value::Null;
     legacy["plan"]["separate"] = json!(true);
     let other = call_tool(&retry, name, legacy).await;
     assert_ne!(a["plan_id"], other["plan_id"]);
@@ -889,4 +894,126 @@ async fn finish_requires_live_generation_and_only_hands_off_once() {
             .count(),
         1
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn intent_retries_across_independent_servers_and_restart() {
+    use daruma_storage::Db;
+    let path = std::env::temp_dir().join(format!("intent-{}.sqlite", uuid::Uuid::new_v4()));
+    let open = || async {
+        TestAppBuilder::default()
+            .rule_engine_gate()
+            .build_with_db(Db::open(path.to_str().unwrap()).await.unwrap())
+            .await
+    };
+    let a = open().await;
+    let b = open().await;
+    let token = a.admin_token.clone();
+    let client = |addr| ApiClient::new(format!("http://{addr}"), token.clone());
+    async fn serve(app: &common::TestApp) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = app.router.clone();
+        (
+            addr,
+            tokio::spawn(async move { axum::serve(listener, router).await.unwrap() }),
+        )
+    }
+    let (a_addr, a_server) = serve(&a).await;
+    let (b_addr, b_server) = serve(&b).await;
+    let first = client(a_addr);
+    let project = call_tool(&first, "daruma_project_create", json!({"title":"intent"})).await;
+    let pid = &project["project_id"];
+    let mut create = create_task_command(pid.as_str().unwrap(), "start", uuid::Uuid::new_v4());
+    create["command"]["task"]["status"] = json!("todo");
+    let result = first.post_json("/v1/commands", create).await.unwrap();
+    let task = &result["data"][0]["payload"]["task"]["id"];
+    call_tool(&first,"daruma_rule_create",json!({"rule":{"rule_key":"intent-advice","title":"intent-advice",
+        "scope":{"kind":"project","id":pid},"trigger":"task.before_start","requirement":{"type":"decision_record"},
+        "mode":"recommendation","message":"intent-advice","override_allowed":false}})).await;
+    let args = json!({"id":task,"kind":"intent","body":"working","client_command_id":uuid::Uuid::new_v4()});
+    let events = || sqlx::query_scalar::<_, i64>("SELECT count(*) FROM events").fetch_one(&a.pool);
+    let initial = events().await.unwrap();
+    for invalid in [json!(""), json!("not-a-uuid"), json!(123)] {
+        let mut request = args.clone();
+        request["client_command_id"] = invalid;
+        assert_eq!(
+            dispatch(&first, "daruma_comment", request).await["isError"],
+            true
+        );
+    }
+    assert_eq!(events().await.unwrap(), initial);
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+    let mut calls = Vec::new();
+    for agent in [first, client(b_addr)] {
+        let barrier = barrier.clone();
+        let args = args.clone();
+        calls.push(tokio::spawn(async move {
+            barrier.wait().await;
+            call_tool(&agent, "daruma_comment", args).await
+        }));
+    }
+    let original = calls.pop().unwrap().await.unwrap();
+    assert_eq!(calls.pop().unwrap().await.unwrap(), original);
+    assert!(original["id"].is_string());
+    assert!(
+        original["warnings"]
+            .as_array()
+            .is_some_and(|w| !w.is_empty()),
+        "{original}"
+    );
+    let before = a.event_store().load_since(0, 500).await.unwrap();
+    a_server.abort();
+    b_server.abort();
+    assert!(a_server.await.unwrap_err().is_cancelled());
+    assert!(b_server.await.unwrap_err().is_cancelled());
+    let reopened = open().await;
+    let addr = spawn_server(&reopened).await;
+    assert_eq!(
+        call_tool(&client(addr), "daruma_comment", args.clone()).await,
+        original
+    );
+    let after = reopened.event_store().load_since(0, 500).await.unwrap();
+    assert_eq!(json!(before), json!(after));
+    let other = ApiClient::new(format!("http://{addr}"), b.admin_token.clone());
+    assert_ne!(
+        call_tool(&other, "daruma_comment", args.clone()).await["id"],
+        original["id"]
+    );
+    for kind in ["intent", "outcome"] {
+        let request = json!({"id":task,"kind":kind,"body":"working","client_command_id":null});
+        let agent = client(addr);
+        let first = call_tool(&agent, "daruma_comment", request.clone()).await;
+        let second = call_tool(&agent, "daruma_comment", request).await;
+        assert_ne!(first["id"], second["id"]);
+    }
+    let store = a.auth_store();
+    let record = store
+        .list_for_agent(a.admin_agent_id)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    // Warm the original bearer's auth cache through a cacheable route.
+    client(addr)
+        .get_json(&format!("/v1/tasks/{}", task.as_str().unwrap()))
+        .await
+        .unwrap();
+    let mut scoped = record.scope.clone();
+    scoped.projects = daruma_auth::ProjectFilter::Only { projects: vec![] };
+    sqlx::query("UPDATE tokens SET scope_json=? WHERE id=?")
+        .bind(serde_json::to_string(&scoped).unwrap())
+        .bind(record.id.to_string())
+        .execute(&a.pool)
+        .await
+        .unwrap();
+    let denied = dispatch(&client(addr), "daruma_comment", args.clone()).await;
+    assert_eq!(denied["isError"], true, "{denied}");
+    assert!(denied.to_string().contains("403"), "{denied}");
+    store.revoke(record.id).await.unwrap();
+    assert_eq!(
+        dispatch(&client(addr), "daruma_comment", args).await["isError"],
+        true
+    );
+    std::fs::remove_file(path).unwrap();
 }

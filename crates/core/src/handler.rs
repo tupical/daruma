@@ -51,6 +51,20 @@ pub struct ReviewClaim {
 enum WriteGuard<'a> {
     Materialize(&'a MaterializeKey),
     Review(&'a ReviewClaim),
+    Intent(&'a MaterializeKey, &'a Task, bool),
+}
+
+async fn check_intent_project(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    task: &Task,
+) -> Result<Task> {
+    let current = TaskRepo::get_on(&mut **tx, task.id)
+        .await?
+        .ok_or_else(|| CoreError::not_found(format!("task {}", task.id)))?;
+    if current.project_id != task.project_id {
+        return Err(CoreError::forbidden("task project changed"));
+    }
+    Ok(current)
 }
 
 impl ReviewClaim {
@@ -596,6 +610,29 @@ impl CommandHandler {
         result
     }
 
+    pub async fn intent_with_key(
+        &self,
+        cmd: Command,
+        actor: Actor,
+        task: &Task,
+        may_start: bool,
+        key: &MaterializeKey,
+    ) -> Result<DispatchOutcome> {
+        if !matches!(&cmd, Command::AddComment { comment } if comment.task_id == task.id && comment.kind == Some(daruma_domain::CommentKind::Intent))
+        {
+            return Err(CoreError::validation("expected intent comment"));
+        }
+        self.handle_with_run_owner(
+            cmd,
+            actor,
+            None,
+            false,
+            false,
+            Some(WriteGuard::Intent(key, task, may_start)),
+        )
+        .await
+    }
+
     pub async fn submit_claim_for_review(
         &self,
         claim: ReviewClaim,
@@ -632,10 +669,13 @@ impl CommandHandler {
         session_evidence: bool,
         guard: Option<WriteGuard<'_>>,
     ) -> Result<DispatchOutcome> {
-        let (key, review) = match guard {
-            Some(WriteGuard::Materialize(key)) => (Some(key), None),
-            Some(WriteGuard::Review(claim)) => (None, Some(claim)),
-            None => (None, None),
+        let (key, review, intent) = match guard {
+            Some(WriteGuard::Materialize(key)) => (Some(key), None, None),
+            Some(WriteGuard::Review(claim)) => (None, Some(claim), None),
+            Some(WriteGuard::Intent(key, task, may_start)) => {
+                (Some(key), None, Some((task, may_start)))
+            }
+            None => (None, None, None),
         };
         // Evidence must be attributed to the authenticated principal, never to
         // a client-asserted actor: the payload actor is untrusted for
@@ -691,7 +731,14 @@ impl CommandHandler {
             claim.check(self.projects.pool()).await?;
         }
         if let Some(key) = key {
-            if let Some(outcome) = key.lookup(self.projects.pool()).await? {
+            let replay = if let Some((task, _)) = intent {
+                let mut tx = self.projects.pool().begin().await.map_err(storage_error)?;
+                check_intent_project(&mut tx, task).await?;
+                key.lookup(&mut *tx).await?
+            } else {
+                key.lookup(self.projects.pool()).await?
+            };
+            if let Some(outcome) = replay {
                 return Ok(outcome);
             }
         }
@@ -710,7 +757,7 @@ impl CommandHandler {
             authenticated_agent_id.is_some() && matches!(&cmd, Command::StartRun { .. });
         let owned_terminal = authenticated_agent_id.is_some()
             && matches!(&cmd, Command::FailRun { .. } | Command::AbortRun { .. });
-        let gate_override = self.lifecycle_gate.as_ref().map(|_| gate_override_of(&cmd));
+        let mut gate_override = self.lifecycle_gate.as_ref().map(|_| gate_override_of(&cmd));
         // ADR-0007 Q5: `MaterializePlan` needs each created task's
         // `source_event_id` to point at the real `PlanCreated` event id, which
         // only exists once envelopes are built below. Note the command now.
@@ -872,6 +919,30 @@ impl CommandHandler {
             });
         }
 
+        // The comment precedes its implicit transition, including the rule audit.
+        let mut comment_events = Vec::new();
+        let blocked_start = |err: CoreError| daruma_api_dto::MutationWarning {
+            code: "implicit_status_blocked".into(),
+            message: format!("task stays todo: implicit move to in_progress refused: {err}"),
+            details: serde_json::json!({"task_id": intent.map(|(task, _)| task.id), "status":"todo","target":"in_progress"}),
+        };
+        if let Some((task, may_start)) = intent {
+            comment_events = std::mem::take(&mut events);
+            if may_start && task.status == Status::Todo {
+                gate_override = Some(crate::lifecycle_gate::GateOverride {
+                    force: true,
+                    override_reason: None,
+                });
+                match self
+                    .emit_status_transition_events(task, Status::InProgress, &actor, time::now())
+                    .await
+                {
+                    Ok(start) => events = start,
+                    Err(err) => warnings.push(blocked_start(err)),
+                }
+            }
+        }
+
         // Rule-engine audit trail: a `RuleFired` event per acting rule. Only
         // warnings/blocks act, so `Allowed` decisions add nothing — an
         // unconstrained workspace stays silent (spec §1.5; task risk note).
@@ -881,7 +952,14 @@ impl CommandHandler {
             let gate_override = gate_override.unwrap_or_default();
             for check in derive_gate_checks(&events) {
                 let (decision, observations) =
-                    gate.check_observed(&actor, &check, &gate_override).await?;
+                    match gate.check_observed(&actor, &check, &gate_override).await {
+                        Err(err) if intent.is_some() => {
+                            warnings.push(blocked_start(err));
+                            events.clear();
+                            break;
+                        }
+                        other => other?,
+                    };
                 rule_metrics.extend(observations.into_iter().map(|observation| {
                     use daruma_events::event::{
                         OperationalEventType, OperationalMetric, OperationalOutcome,
@@ -964,6 +1042,23 @@ impl CommandHandler {
                             blocked.iter().map(|(d, m)| (d, m.as_str())),
                         );
                         audit.splice(0..0, rule_metrics.drain(..));
+                        // Keep the human message first and append the
+                        // machine-readable unblock hints (when the gate
+                        // provides them) so the caller knows exactly which
+                        // evidence satisfies each blocking rule. Code stays
+                        // `conflict`, the `rule_blocked:` prefix is unchanged.
+                        let hint = match details.get("unblock") {
+                            Some(unblock) => format!(" | unblock: {unblock}"),
+                            None => String::new(),
+                        };
+                        if intent.is_some() {
+                            rule_audit = audit;
+                            warnings.push(blocked_start(CoreError::conflict(format!(
+                                "rule_blocked: {message}{hint}"
+                            ))));
+                            events.clear();
+                            break;
+                        }
                         if !audit.is_empty() {
                             let envs = audit
                                 .into_iter()
@@ -976,15 +1071,6 @@ impl CommandHandler {
                                 self.bus.publish(env.clone());
                             }
                         }
-                        // Keep the human message first and append the
-                        // machine-readable unblock hints (when the gate
-                        // provides them) so the caller knows exactly which
-                        // evidence satisfies each blocking rule. Code stays
-                        // `conflict`, the `rule_blocked:` prefix is unchanged.
-                        let hint = match details.get("unblock") {
-                            Some(unblock) => format!(" | unblock: {unblock}"),
-                            None => String::new(),
-                        };
                         return Err(CoreError::conflict(format!(
                             "rule_blocked: {message}{hint}"
                         )));
@@ -995,8 +1081,9 @@ impl CommandHandler {
 
         // Audit events ride ahead of the mutation they describe (same actor),
         // so a subscriber sees "rule warned" then the transition it warned on.
-        let mut envelopes: Vec<EventEnvelope> = rule_audit
+        let mut envelopes: Vec<EventEnvelope> = comment_events
             .into_iter()
+            .chain(rule_audit)
             .chain(events)
             .chain(rule_metrics)
             .map(|payload| EventEnvelope::new(actor.clone(), payload))
@@ -1016,7 +1103,16 @@ impl CommandHandler {
             )
         });
 
-        if materialising || adding_dependencies || review.is_some() {
+        if intent.is_some() {
+            let mut logs = Vec::new();
+            for env in &envelopes {
+                if let Some(payload) = self.auto_log_event(env).await {
+                    logs.push(EventEnvelope::new(Actor::user(), payload));
+                }
+            }
+            envelopes.extend(logs);
+        }
+        if materialising || adding_dependencies || review.is_some() || intent.is_some() {
             let pool = self.projects.pool();
             let mut tx = pool
                 .begin_with("BEGIN IMMEDIATE")
@@ -1025,6 +1121,12 @@ impl CommandHandler {
             if let Some(claim) = review {
                 claim.check(&mut *tx).await?;
             }
+            let current_task = if let Some((task, _)) = intent {
+                let current = check_intent_project(&mut tx, task).await?;
+                Some((task, current))
+            } else {
+                None
+            };
             if let Some(key) = key {
                 if let Some(outcome) = key.lookup(&mut *tx).await? {
                     return Ok(outcome);
@@ -1037,8 +1139,27 @@ impl CommandHandler {
                     return Err(CoreError::conflict("client_command_id_legacy_receipt"));
                 }
             }
+            if current_task.is_some_and(|(before, current)| {
+                before.updated_event_id != current.updated_event_id
+                    || before.status != current.status
+            }) {
+                return Err(CoreError::conflict("task changed before intent comment"));
+            }
             let mut events = Vec::with_capacity(envelopes.len());
             for envelope in envelopes {
+                if let Event::CommentAdded { comment } = &envelope.payload {
+                    if intent.is_some()
+                        && sqlx::query_scalar::<_, bool>(
+                            "SELECT EXISTS(SELECT 1 FROM comments WHERE id=?)",
+                        )
+                        .bind(comment.id.to_string())
+                        .fetch_one(&mut *tx)
+                        .await
+                        .map_err(storage_error)?
+                    {
+                        return Err(CoreError::conflict("comment id already exists"));
+                    }
+                }
                 if let Event::TaskCreated { task } = &envelope.payload {
                     let id = task
                         .id
@@ -1095,7 +1216,18 @@ impl CommandHandler {
                     Event::EvidenceRecorded { evidence } => {
                         EvidenceRepo::insert_on(&mut *tx, evidence).await?
                     }
-                    Event::TaskStatusChanged { .. } if review.is_some() => {}
+                    Event::DocumentContentAppended {
+                        document_id,
+                        append,
+                        at,
+                    } if intent.is_some() => {
+                        self.documents
+                            .as_ref()
+                            .ok_or_else(|| CoreError::storage("document repository unavailable"))?
+                            .append_content_tx(&mut tx, &event, *document_id, append, *at)
+                            .await?;
+                    }
+                    Event::TaskStatusChanged { .. } if review.is_some() || intent.is_some() => {}
                     Event::SourceUpserted { .. }
                     | Event::PlanSourceSet { .. }
                     | Event::PlanCreated { .. }
@@ -1129,7 +1261,9 @@ impl CommandHandler {
                 self.spawn_search_index(event.clone());
                 self.bus.publish(event.clone());
             }
-            self.auto_append_logs(&outcome.events).await;
+            if intent.is_none() {
+                self.auto_append_logs(&outcome.events).await;
+            }
             return Ok(outcome);
         }
 
@@ -1826,49 +1960,48 @@ impl CommandHandler {
     ///
     /// [`AutoAppendSettings`]: daruma_domain::AutoAppendSettings
     async fn auto_append_logs(&self, persisted: &[EventEnvelope]) {
-        let Some(documents) = &self.documents else {
-            return;
-        };
         for env in persisted {
-            let Some((project_id, kind, line)) = self.render_log_line(env).await else {
-                continue;
-            };
-            let enabled = match &self.project_settings {
-                Some(repo) => {
-                    let settings = repo.auto_append(project_id).await.unwrap_or_default();
-                    match kind {
-                        DocumentKind::Interview => settings.interview,
-                        DocumentKind::HumanLog => settings.human_log,
-                    }
+            if let Some(event) = self.auto_log_event(env).await {
+                if let Err(e) = self.persist_signal_event(event).await {
+                    tracing::warn!(err = %e, "auto-append: write failed");
                 }
-                None => true,
-            };
-            if !enabled {
-                continue;
-            }
-            let doc = match documents
-                .list_by_project(project_id, Some(kind), false)
-                .await
-            {
-                // The log is the oldest non-archived doc of its kind.
-                Ok(docs) => docs.into_iter().next(),
-                Err(e) => {
-                    tracing::warn!(err = %e, "auto-append: document lookup failed");
-                    continue;
-                }
-            };
-            let Some(doc) = doc else { continue };
-            if let Err(e) = self
-                .persist_signal_event(Event::DocumentContentAppended {
-                    document_id: doc.id,
-                    append: line,
-                    at: env.occurred_at,
-                })
-                .await
-            {
-                tracing::warn!(err = %e, "auto-append: write failed");
             }
         }
+    }
+
+    async fn auto_log_event(&self, env: &EventEnvelope) -> Option<Event> {
+        let documents = self.documents.as_ref()?;
+        let (project_id, kind, line) = self.render_log_line(env).await?;
+        let enabled = match &self.project_settings {
+            Some(repo) => {
+                let settings = repo.auto_append(project_id).await.unwrap_or_default();
+                match kind {
+                    DocumentKind::Interview => settings.interview,
+                    DocumentKind::HumanLog => settings.human_log,
+                }
+            }
+            None => true,
+        };
+        if !enabled {
+            return None;
+        }
+        let doc = match documents
+            .list_by_project(project_id, Some(kind), false)
+            .await
+        {
+            // The log is the oldest non-archived doc of its kind.
+            Ok(docs) => docs.into_iter().next(),
+            Err(e) => {
+                tracing::warn!(err = %e, "auto-append: document lookup failed");
+                return None;
+            }
+        };
+        let doc = doc?;
+        Some(Event::DocumentContentAppended {
+            document_id: doc.id,
+            append: line,
+            at: env.occurred_at,
+        })
     }
 
     /// Decide whether an event lands in a log, and render the line.
