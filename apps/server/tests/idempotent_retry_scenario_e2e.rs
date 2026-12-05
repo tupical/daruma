@@ -690,7 +690,7 @@ async fn finish_requires_live_generation_and_only_hands_off_once() {
         Capability::RunWrite,
     ]
     .into();
-    let (token, _) = common::mint_pat(
+    let (token, agent) = common::mint_pat(
         &app.auth_store(),
         caps,
         ProjectFilter::Only {
@@ -698,22 +698,60 @@ async fn finish_requires_live_generation_and_only_hands_off_once() {
         },
     )
     .await;
+    let first = call_tool(&client, "daruma_session_start", json!({"agent_id":agent})).await;
+    let second = call_tool(&client, "daruma_session_start", json!({"agent_id":agent})).await;
     let client = ApiClient::new(base.clone(), token);
-    let started = call_tool(
+    let select = |session: &Value| {
+        dispatch(
+            &client,
+            "daruma_plan_drain_next",
+            json!({"plan_id":plan["plan_id"],"expected_task_id":plan["task_ids_by_key"]["work"],"session_id":session["data"]["id"].as_str().unwrap()}),
+        )
+    };
+    let (a, b) = tokio::join!(select(&first), select(&second));
+    let (won, busy) = if a["isError"] == true { (b, a) } else { (a, b) };
+    assert_ne!(won["isError"], true, "{won}");
+    assert!(busy.to_string().contains("selection_changed"), "{busy}");
+    let started: Value = serde_json::from_str(won["content"][0]["text"].as_str().unwrap()).unwrap();
+    let id = &started["task_id"];
+    let repeated = dispatch(
         &client,
         "daruma_plan_drain_next",
-        json!({"plan_id":plan["plan_id"],"expected_task_id":plan["task_ids_by_key"]["work"]}),
+        json!({"plan_id":plan["plan_id"],"expected_task_id":id}),
     )
     .await;
-    let id = &started["task_id"];
+    assert!(
+        repeated.to_string().contains("selection_changed"),
+        "{repeated}"
+    );
+    let live = app
+        .state
+        .claims
+        .get_active_for_task(serde_json::from_value(id.clone()).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(json!(live.claim_id), started["claim"]["claim_id"]);
     let stale = json!({"task_id":id,"claim_id":started["claim"]["claim_id"],"project_id":pid,"summary":"ready for independent review"});
-    call_tool(&client, "daruma_release", json!({"task_id":id})).await;
+    call_tool(
+        &client,
+        "daruma_release",
+        json!({"task_id":id,"claim_id":started["claim"]["claim_id"]}),
+    )
+    .await;
     let renewed = call_tool(
         &client,
         "daruma_plan_drain_next",
         json!({"plan_id":plan["plan_id"],"run_id":started["run_id"],"expected_task_id":id}),
     )
     .await;
+    let release = dispatch(
+        &client,
+        "daruma_release",
+        json!({"task_id":id,"claim_id":stale["claim_id"]}),
+    )
+    .await;
+    assert!(release.to_string().contains("claim_changed"), "{release}");
     let mut request = stale.clone();
     request["claim_id"] = renewed["claim"]["claim_id"].clone();
     assert_ne!(request["claim_id"], stale["claim_id"]);

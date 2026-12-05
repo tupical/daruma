@@ -5,7 +5,7 @@ intent: "how-to"
 owner: "Daruma maintainers"
 status: "active"
 source_of_truth: "docs/mcp/EXECUTOR-LOOP.md"
-last_verified: "2026-11-18"
+last_verified: "2026-12-05"
 ---
 
 # Executor loop (MCP)
@@ -19,7 +19,7 @@ Canonical agent loop for draining a plan without a human in the loop. Stateless 
   An omitted-`run_id` drain that hands out no task (null or error) aborts the run it opened itself; one that hands out a task returns that `run_id` — keep it, and after the task's handoff close it with `daruma_run_complete` (or `daruma_run_abort`), otherwise it holds the plan open (`plan_close_blocked_by_run` names it).
 - Workspace default project set (`daruma_project_use`) when tasks are project-scoped.
 
-Pass `expected_task_id` to `daruma_plan_drain_next` when acting on a previously observed plan head. Use the task's UUID with or without the `tsk_` prefix. The server checks the current first eligible task in the same transaction that records the claim. If the head changed or no task is eligible, it returns `selection_changed` and claims nothing. Refresh readiness before trying again. This option applies to a single plan. Calls that omit it retain the ordinary next-task behavior.
+Pass `expected_task_id` to `daruma_plan_drain_next` when acting on a previously observed plan head. Use the task's UUID with or without the `tsk_` prefix. The server checks the current first eligible task in the same transaction that records the claim. If the head changed, the expected task has a live claim (including one held by the caller), or no task is eligible, it returns `selection_changed` and claims nothing. Refresh readiness before trying again. This option applies to a single plan. Calls that omit it retain the ordinary next-task behavior. To release the generation you acquired, pass its `claim_id` with the task ID to `daruma_release`. A stale generation returns `claim_changed` and preserves the current holder.
 
 ## Loop
 

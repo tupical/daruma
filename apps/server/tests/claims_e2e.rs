@@ -249,6 +249,20 @@ async fn claims_acquire_returns_mutation_response() {
 }
 
 #[tokio::test]
+async fn release_accepts_prefixed_claim_id() {
+    let h = test_app().await;
+    let task_id = create_task(&h.router, &h.admin_token).await;
+    let body = format!(r#"{{"task_id":"{task_id}","ttl_secs":60}}"#);
+    let (status, acquired) = post_json(&h.router, &h.admin_token, "/v1/claims", &body).await;
+    assert_eq!(status, StatusCode::OK, "{acquired}");
+    let claim_id = acquired["data"]["claim_id"].as_str().unwrap();
+    let path = format!("/v1/claims/me/{task_id}/clm_{claim_id}");
+    let (status, released) = delete_json(&h.router, &h.admin_token, &path).await;
+    assert_eq!(status, StatusCode::OK, "{released}");
+    assert_no_claim(&h, &task_id).await;
+}
+
+#[tokio::test]
 async fn claims_acquire_and_release() {
     let h = test_app().await;
     let task_id = create_task(&h.router, &h.admin_token).await;

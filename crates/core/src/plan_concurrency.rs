@@ -141,10 +141,25 @@ impl NextTaskResolver<'_> {
         expected: ExpectedTask<'_>,
     ) -> Result<NextTask> {
         let (next, _) = self
-            .observe(plan_id, agent_id, None, session_id, Some((conn, expected)))
+            .observe(
+                plan_id,
+                agent_id,
+                None,
+                session_id,
+                Some((&mut *conn, expected)),
+            )
             .await?;
-        next.filter(|next| next.task_id == expected.id)
-            .ok_or_else(selection_changed)
+        let next = next
+            .filter(|next| next.task_id == expected.id)
+            .ok_or_else(selection_changed)?;
+        // An exact selection consumes an unclaimed task, even for the same bearer.
+        if AgentClaimRepo::get_active_for_task_on(conn, next.task_id)
+            .await?
+            .is_some()
+        {
+            return Err(selection_changed());
+        }
+        Ok(next)
     }
 
     async fn observe(

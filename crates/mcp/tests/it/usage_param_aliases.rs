@@ -74,6 +74,18 @@ async fn error_of(tool: &str, args: Value) -> String {
 }
 
 #[tokio::test]
+async fn release_with_null_claim_id_uses_task_route() {
+    assert_eq!(
+        path_of(
+            "daruma_release",
+            json!({"task_id": "tsk_1", "claim_id": null})
+        )
+        .await,
+        "/v1/claims/me/tsk_1"
+    );
+}
+
+#[tokio::test]
 async fn plan_next_task_accepts_plan_id_alias_and_optional_run_id() {
     assert_eq!(
         path_of("daruma_plan_next_task", json!({"plan_id": "pln_1"})).await,

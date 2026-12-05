@@ -417,6 +417,10 @@ fn authed_routes(state: AppState, auth_layer: AuthLayer) -> Router {
         // ── Claim routes (W3.1) ─────────────────────────────────────────────
         .route("/claims", post(acquire_claim).get(list_active_claims))
         .route("/claims/{agent_id}/{task_id}", delete(release_claim))
+        .route(
+            "/claims/{agent_id}/{task_id}/{claim_id}",
+            delete(release_claim),
+        )
         // ── Work-lease routes (parallel-agent file coordination) ────────────
         .route("/leases", post(reserve_files).get(active_work))
         .route(
@@ -8849,38 +8853,60 @@ async fn acquire_claim(
     }
 }
 
+#[derive(Deserialize)]
+struct ReleaseClaimPath {
+    agent_id: String,
+    task_id: String,
+    claim_id: Option<String>,
+}
+
 async fn release_claim(
     auth: axum::Extension<AuthContext>,
     State(state): State<AppState>,
-    Path((agent_id_str, task_id_str)): Path<(String, String)>,
+    Path(path): Path<ReleaseClaimPath>,
 ) -> Result<impl IntoResponse, ApiError> {
     auth.require(Capability::RunWrite)
         .map_err(ApiError::from_missing_cap)?;
     // `me` = the authenticated holder, so callers need not know their own id.
-    let agent_id = if agent_id_str == "me" {
+    let agent_id = if path.agent_id == "me" {
         auth.agent_id
     } else {
-        parse_id(agent_id_str, "agent id")?
+        parse_id(path.agent_id, "agent id")?
     };
-    let task_id = parse_id(&task_id_str, "task id")?;
+    let task_id = parse_id(path.task_id, "task id")?;
     if agent_id != auth.agent_id {
         return Err(ApiError::from(CoreError::forbidden(
             "claim release must be performed by the authenticated holder",
         )));
     }
-    let envs = state
-        .commands
-        .dispatch(
-            Command::ReleaseClaim { agent_id, task_id },
-            actor_from(&auth, None),
-        )
-        .await
-        .map_err(ApiError::from)?;
-    let last = envs.last();
+    let actor = actor_from(&auth, None);
+    let last = if let Some(raw) = path.claim_id {
+        let claim_id = parse_id(raw, "claim id")?;
+        let released = state
+            .commands
+            .handler()
+            .release_claim(actor, agent_id, task_id, claim_id)
+            .await
+            .map_err(ApiError::from)?
+            .ok_or_else(|| {
+                ApiError::from(CoreError::coded_conflict(
+                    "claim_changed",
+                    "Claim generation is no longer current",
+                ))
+            })?;
+        Some(released)
+    } else {
+        state
+            .commands
+            .dispatch(Command::ReleaseClaim { agent_id, task_id }, actor)
+            .await
+            .map_err(ApiError::from)?
+            .pop()
+    };
     Ok(Json(MutationResponse {
         success: true,
-        event_id: last.map(|e| e.id),
-        event_seq: last.map(|e| e.seq),
+        event_id: last.as_ref().map(|e| e.id),
+        event_seq: last.as_ref().map(|e| e.seq),
         data: serde_json::json!({ "agent_id": agent_id, "task_id": task_id }),
         warnings: vec![],
         client_command_id: None,

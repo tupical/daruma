@@ -3086,9 +3086,19 @@ async fn dispatch_tool(client: &ApiClient, name: &str, arguments: Value) -> anyh
             // `me` = the authenticated holder when agent_id is omitted.
             let agent_id = optional_agent_id(&args).unwrap_or_else(|| "me".to_string());
             let task_id = resolve_task_id(&args, "task_id")?;
-            client
-                .delete_json(&format!("/v1/claims/{agent_id}/{task_id}"))
-                .await
+            let path = if args.get("claim_id").is_some_and(|v| !v.is_null()) {
+                let task = task_id.parse::<daruma_shared::TaskId>()?;
+                let agent = if agent_id == "me" {
+                    agent_id
+                } else {
+                    agent_id.parse::<daruma_shared::AgentId>()?.to_string()
+                };
+                let claim = required_string(&args, "claim_id")?.parse::<daruma_shared::ClaimId>()?;
+                format!("/v1/claims/{agent}/{task}/{}", claim.as_uuid())
+            } else {
+                format!("/v1/claims/{agent_id}/{task_id}")
+            };
+            client.delete_json(&path).await
         }
 
         // ── Work-lease tools (parallel-agent file coordination) ──────────
@@ -5165,7 +5175,8 @@ fn schema_release() -> Value {
         "type":"object",
         "properties": {
             "agent_id": {"type":"string","format":"uuid","description":"Default: token's agent."},
-            "task_id":  {"type":"string"}
+            "task_id":  {"type":"string"},
+            "claim_id": {"type":"string"}
         },
         "required":["task_id"]
     })
