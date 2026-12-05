@@ -5,6 +5,7 @@
 
 use axum::http::StatusCode;
 use daruma_auth::{Capabilities, Capability, ProjectFilter};
+use daruma_mcp::{dispatch_request_with_profile, ApiClient, JsonRpcRequest, ToolProfile};
 use daruma_shared::ProjectId;
 use serde_json::{json, Value};
 
@@ -913,4 +914,135 @@ async fn anchored_readers_expose_only_content_attached_to_the_readable_task() {
     )
     .await;
     assert_eq!(s, StatusCode::FORBIDDEN);
+}
+
+async fn dispatch(client: &ApiClient, name: &str, arguments: Value) -> Value {
+    let req = JsonRpcRequest {
+        jsonrpc: "2.0".into(),
+        id: Some(json!(1)),
+        method: "tools/call".into(),
+        params: Some(json!({ "name": name, "arguments": arguments })),
+    };
+    let resp = dispatch_request_with_profile(client, ToolProfile::Full, req)
+        .await
+        .unwrap();
+    assert!(resp.error.is_none(), "tool {name}: {:?}", resp.error);
+    resp.result.unwrap()
+}
+
+async fn call_tool(client: &ApiClient, name: &str, arguments: Value) -> Value {
+    let result = dispatch(client, name, arguments).await;
+    assert_ne!(result["isError"], true, "tool {name} failed: {result}");
+    let text = result["content"][0]["text"].as_str().unwrap_or_default();
+    serde_json::from_str(text).unwrap()
+}
+
+#[tokio::test]
+async fn scoped_append_controls() {
+    let h = test_app().await;
+    let base = format!("http://{}", common::spawn_server(&h).await);
+    let admin = ApiClient::new(base.clone(), h.admin_token.clone());
+    let project_a = create_project(&h, "A").await;
+    let project_b = create_project(&h, "B").await;
+    let materialize = "daruma_plan_materialize";
+    let plan_a = call_tool(
+        &admin,
+        materialize,
+        json!({
+            "plan":{"title":"A","project_id":project_a}, "tasks":[{"title":"Seed A"}]
+        }),
+    )
+    .await;
+    let plan_b = call_tool(&admin, materialize, json!({
+        "plan":{"title":"B","project_id":project_b},
+        "tasks":[{"key":"start","title":"Start B","blocks":["end"]},{"key":"end","title":"End B"}]
+    })).await;
+    let (token, _) = mint_pat(
+        &h.auth_store(),
+        [
+            Capability::TaskRead,
+            Capability::TaskWrite,
+            Capability::PlanRead,
+            Capability::PlanWrite,
+            Capability::ProjectRead,
+            Capability::TaskRelationWrite,
+        ]
+        .into(),
+        ProjectFilter::Only {
+            projects: vec![project_a.parse().unwrap()],
+        },
+    )
+    .await;
+    let scoped = ApiClient::new(base, token);
+    let append = |id: &Value| {
+        json!({
+            "plan":{"id":id},
+            "tasks":[{"key":"prepare","title":"Prepare A"},
+                     {"key":"finish","title":"Finish A","depends_on":["prepare"]}]
+        })
+    };
+    let count = || sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM events").fetch_one(&h.pool);
+    let before = count().await.unwrap();
+    for id in [
+        &plan_b["plan_id"],
+        &json!("bad-id"),
+        &json!(uuid::Uuid::new_v4()),
+    ] {
+        let result = dispatch(&scoped, materialize, append(id)).await;
+        assert_eq!(result["isError"], true, "append to {id}: {result}");
+        assert_eq!(
+            count().await.unwrap(),
+            before,
+            "append to {id} wrote events"
+        );
+    }
+    let added = call_tool(&scoped, materialize, append(&plan_a["plan_id"])).await;
+    assert_eq!(added["plan_id"], plan_a["plan_id"]);
+    let a = &added["task_ids_by_key"];
+    let b = &plan_b["task_ids_by_key"];
+    for (plan, project, mut expected, edges) in [
+        (
+            &plan_a,
+            &project_a,
+            vec![&plan_a["task_ids"][0], &a["prepare"], &a["finish"]],
+            json!([{"from":a["prepare"],"to":a["finish"],"kind":"depends_on"}]),
+        ),
+        (
+            &plan_b,
+            &project_b,
+            vec![&b["start"], &b["end"]],
+            json!([{"from":b["start"],"to":b["end"],"kind":"blocks"}]),
+        ),
+    ] {
+        let graph = call_tool(
+            &admin,
+            "daruma_plan_graph",
+            json!({"plan_id":plan["plan_id"]}),
+        )
+        .await;
+        let tasks = call_tool(
+            &admin,
+            "daruma_plan_get",
+            json!({"id":plan["plan_id"],"view":"tasks"}),
+        )
+        .await;
+        assert_eq!(graph["edges"], edges);
+        expected.sort_by_key(|id| id.as_str().unwrap());
+        assert!(expected.windows(2).all(|pair| pair[0] != pair[1]));
+        for rows in [&graph["nodes"], &tasks["tasks"]] {
+            let mut actual: Vec<_> = rows
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| &row["task_id"])
+                .collect();
+            actual.sort_by_key(|id| id.as_str().unwrap());
+            assert_eq!(actual, expected);
+        }
+        for id in expected {
+            let task = call_tool(&admin, "daruma_get", json!({"id":id})).await;
+            assert_eq!(&task["id"], id);
+            assert_eq!(task["project_id"], *project);
+        }
+    }
 }
