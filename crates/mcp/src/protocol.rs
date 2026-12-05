@@ -11,7 +11,33 @@ pub struct JsonRpcRequest {
     pub id: Option<serde_json::Value>,
     pub method: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "parse_params")]
     pub params: Option<serde_json::Value>,
+}
+
+// Validate query arguments from the original bytes before Value collapses duplicate keys.
+fn parse_params<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<serde_json::Value>, D::Error> {
+    use serde::de::Error;
+    let Some(raw) = Option::<Box<serde_json::value::RawValue>>::deserialize(d)? else {
+        return Ok(None);
+    };
+    let params: serde_json::Value = serde_json::from_str(raw.get()).map_err(D::Error::custom)?;
+    if params.get("name").and_then(|v| v.as_str()) == Some("daruma_query") {
+        #[derive(Deserialize)]
+        struct Call<'a> {
+            #[serde(borrow)]
+            arguments: &'a serde_json::value::RawValue,
+        }
+        let call: Call = serde_json::from_str(raw.get()).map_err(D::Error::custom)?;
+        if call.arguments.get().len() > 32 * 1024 {
+            return Err(D::Error::custom("query exceeds 32 KiB"));
+        }
+        serde_json::from_str::<daruma_api_dto::query::QueryRequest>(call.arguments.get())
+            .map_err(D::Error::custom)?;
+    }
+    Ok(Some(params))
 }
 
 /// JSON-RPC 2.0 response frame.

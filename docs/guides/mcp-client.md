@@ -1,3 +1,12 @@
+---
+audience: developer
+intent: reference
+owner: Daruma
+status: active
+source_of_truth: docs/guides/mcp-client.md
+last_verified: '2026-12-05'
+---
+
 # MCP client local data (`daruma mcp`)
 
 The stdio MCP binary keeps **no** state in the repository. All on-disk
@@ -243,3 +252,77 @@ on the next startup. Hosted `/v1/mcp` sessions never read a local
 - `~/.config/daruma/` — retired in favour of `~/.agents/daruma/`
 - `./daruma/workspaces.json` in the git tree
 - `.local-data/` — unused; ignored if present in a checkout
+
+## Versioned read queries
+
+Use `POST /v1/query` or `daruma_query` in the full MCP profile. Its arguments are
+the REST body. Check `initialize.capabilities.experimental["daruma/query"]` for
+the contract version and unavailable operations. An older server can still serve
+ordinary lists. A client that needs an exact selection must report unsupported
+queries instead of substituting a legacy list. Both transports authenticate and
+authorize the request before returning rows. The full-profile tool schema shows
+three levels of filter expressions. Both transports validate up to six levels,
+counting the outer expression and the leaf.
+
+This query returns every visible project and the creation date of its latest
+task, including closed tasks. The nested limit applies to each project. Empty
+projects return `"tasks": null`. To continue the project list, send the same
+request with its `next_cursor`.
+
+```json
+{
+  "query_version": 1,
+  "resource": "projects",
+  "scope": {"all_visible": true},
+  "select": ["id", "title"],
+  "include": {
+    "tasks": {
+      "select": ["created_at"],
+      "sort": [
+        {"field": "created_at", "direction": "desc"},
+        {"field": "id", "direction": "asc"}
+      ],
+      "limit": 1
+    }
+  }
+}
+```
+
+Task queries accept recursive `and`, `or`, and `not` expressions and typed
+`{field, op, value}` leaves. A null test uses `is_null` with the value omitted.
+`dependencies.none` means the union of current incoming Blocks and every plan
+membership's prerequisites is empty. `dependencies.satisfied` means every
+prerequisite in that union exists and is Done. An empty set satisfies both.
+A missing prerequisite or unavailable permission produces an error. A successful
+page contains exactly the selected fields. Nullable selected fields are present
+with JSON null. `has_more` is true exactly when a continuation cursor is present.
+The default order is creation time followed by ID ascending. A page is a single
+read snapshot. Between pages data and permissions can change. Cursors are bound
+to the query, authority and database and expire on server restart.
+
+The versioned request reserves `assignee.eq({"self":true})` for durable
+assignment to the acting logical agent. Assignment records belong to the sticky
+assignment writer. They carry the assignee, next action, reason, author,
+assignment time, original age and optional explicit end condition. Claim expiry
+or a change of holder does not end an assignment. The read adapter uses the nullable `tasks.assignee_logical_agent_id` projection
+when installed. The hosted gateway checks the selected logical agent in the
+authenticated account and workspace and binds the resolved alias group to the
+request and cursor. The selected value is null or `{"logical_agent_id":"…"}`.
+A missing assignment projection or readiness evaluator returns
+`query_capability_unavailable`. Standalone OSS requires a trusted identity
+adapter for equality with a logical agent.
+
+Task `revision` projects the last update's event ID. The originating
+`source_event_id`, update actor, creator, result owner, durable assignee and
+current holder have distinct meanings. The task field ownership taxonomy in
+`daruma_domain::field_ownership` governs amendments and execution updates.
+Selecting a field grants read access only.
+
+A linked read grant requires an authenticated Task or Plan root and a verified
+typed relationship. A linked-context adapter must return the stable owner
+reference, `is_foreign` relative to the acting owner, the root reference and the
+relationship that granted access. Clients cannot supply an owner or grant in the
+AST. The native plan projection checks PlanRead and project visibility. Requesting
+`read_context` requires the trusted resolver. A
+membership requiring a cross-owner grant fails until the linked-context resolver
+can establish it. Writes, assignment and claim check their own permissions.

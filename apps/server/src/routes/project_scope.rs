@@ -38,6 +38,7 @@ async fn check(state: &AppState, auth: &AuthContext, req: Request) -> Result<Req
     match parts.as_slice() {
         // Each collection handler filters before pagination. MCP re-enters REST.
         ["mcp"] => return Ok(req),
+        ["query"] if req.method() == Method::POST => return Ok(req),
         ["tasks" | "projects" | "plans" | "search" | "repo-scopes"] if read => return Ok(req),
         // These handlers resolve the stored project before reading or writing.
         ["audit", "findings"] | ["audit", "findings", _] if read => return Ok(req),

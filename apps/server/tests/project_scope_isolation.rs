@@ -524,3 +524,178 @@ async fn historical_foreign_blocker_does_not_hide_own_work_but_history_stays_pri
     assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
     assert!(!body.to_string().contains(&foreign));
 }
+
+#[tokio::test]
+async fn query_contract_latest_and_pagination_over_rest_and_mcp() {
+    let h = test_app().await;
+    let alpha = create_project(&h, "Alpha").await;
+    let beta = create_project(&h, "Empty").await;
+    let gamma = create_project(&h, "Gamma").await;
+    let cancelled = create_task(&h, &gamma, "cancelled final").await;
+    let first = create_task(&h, &alpha, "later edit").await;
+    let last = create_task(&h, &alpha, "closed").await;
+    let tied = create_task(&h, &alpha, "same creation instant").await;
+    for (id, created, updated, status) in [
+        (&cancelled, "2025-03-02", "2025-03-02", "cancelled"),
+        (&tied, "2025-04-01", "2025-06-02", "todo"),
+        (&first, "2025-01-01", "2025-06-01", "todo"),
+        (&last, "2025-04-01", "2025-04-01", "done"),
+    ] {
+        sqlx::query("UPDATE tasks SET created_at=?,updated_at=?,status=? WHERE id=?")
+            .bind(format!("{created}T00:00:00Z"))
+            .bind(format!("{updated}T00:00:00Z"))
+            .bind(status)
+            .bind(id.parse::<daruma_shared::TaskId>().unwrap().to_string())
+            .execute(&h.pool)
+            .await
+            .unwrap();
+    }
+    let mut q = json!({"query_version":1,"resource":"projects","scope":{"project_ids":[alpha,beta,gamma]},
+        "select":["id","title"],"sort":[{"field":"id","direction":"asc"}],
+        "include":{"tasks":{"select":["created_at"],"sort":[{"field":"created_at","direction":"desc"},{"field":"id","direction":"asc"}],"limit":1}}});
+    let (status, rest) = json_post(
+        h.router.clone(),
+        &h.admin_token,
+        "/v1/query",
+        &q.to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{rest}");
+    let items = rest["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3);
+    assert_eq!(
+        items[2],
+        json!({"id":gamma,"title":"Gamma","tasks":[{"created_at":"2025-03-02T00:00:00Z"}]})
+    );
+    assert_eq!(
+        items[0],
+        json!({"id":alpha,"title":"Alpha","tasks":[{"created_at":"2025-04-01T00:00:00Z"}]})
+    );
+    assert_eq!(items[1], json!({"id":beta,"title":"Empty","tasks":null}));
+    let addr = common::spawn_server(&h).await;
+    let client = reqwest::Client::new();
+    let reply:Value=client.post(format!("http://{addr}/v1/mcp?profile=full")).bearer_auth(&h.admin_token)
+        .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"daruma_query","arguments":q}}))
+        .send().await.unwrap().json().await.unwrap();
+    let mcp: Value =
+        serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(mcp["items"], rest["items"]);
+    assert_eq!(mcp["query_hash"], rest["query_hash"]);
+    let mut tie_query = q.clone();
+    tie_query["include"]["tasks"]["select"] = json!(["id"]);
+    let (_, tie) = json_post(
+        h.router.clone(),
+        &h.admin_token,
+        "/v1/query",
+        &tie_query.to_string(),
+    )
+    .await;
+    assert_eq!(tie["items"][0]["tasks"], json!([{"id":last.min(tied)}]));
+    let raw = q.to_string().replace(
+        r#""query_version":1"#,
+        r#""query_version":2,"query_version":1"#,
+    );
+    let rpc = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"daruma_query","arguments":{raw}}}}}"#
+    );
+    for (path, body) in [("/v1/query", raw), ("/v1/mcp?profile=full", rpc)] {
+        let response = client
+            .post(format!("http://{addr}{path}"))
+            .bearer_auth(&h.admin_token)
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            response.status().is_client_error(),
+            "duplicate version accepted by {path}"
+        );
+    }
+    q["limit"] = 1.into();
+    let (_, page) = json_post(
+        h.router.clone(),
+        &h.admin_token,
+        "/v1/query",
+        &q.to_string(),
+    )
+    .await;
+    assert_eq!(page["has_more"], true);
+    q["cursor"] = page["next_cursor"].clone();
+    q["limit"] = 2.into();
+    let (_, next) = json_post(
+        h.router.clone(),
+        &h.admin_token,
+        "/v1/query",
+        &q.to_string(),
+    )
+    .await;
+    assert_eq!(next["items"], json!([items[1], items[2]]));
+    assert_eq!(next["has_more"], false);
+    assert_eq!(next["next_cursor"], Value::Null);
+    let scoped = token_for(&h, &alpha).await;
+    let (denied, _) = json_post(h.router.clone(), &scoped, "/v1/query", &q.to_string()).await;
+    assert_eq!(denied, StatusCode::FORBIDDEN);
+    q["scope"] = json!({"all_visible":true});
+    let (stale, _) = json_post(h.router.clone(), &scoped, "/v1/query", &q.to_string()).await;
+    assert_eq!(stale, StatusCode::BAD_REQUEST);
+    q.as_object_mut().unwrap().remove("cursor");
+    let (_, visible) = json_post(h.router.clone(), &scoped, "/v1/query", &q.to_string()).await;
+    assert_eq!(visible["items"], json!([items[0]]));
+}
+
+#[tokio::test]
+async fn query_contract_dependencies_and_assignment_are_distinct() {
+    let h = test_app().await;
+    let project = create_project(&h, "Tournament").await;
+    let source = create_task(&h, &project, "Published rules").await;
+    let target = create_task(&h, &project, "Run tournament").await;
+    let plan = create_plan(&h, &project, "Season").await;
+    sqlx::query("UPDATE tasks SET status='done' WHERE id=?")
+        .bind(source.parse::<daruma_shared::TaskId>().unwrap().to_string())
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO plan_tasks(plan_id,task_id,position,depends_on_json) VALUES(?,?,0,?)")
+        .bind(plan.parse::<daruma_shared::PlanId>().unwrap().to_string())
+        .bind(target.parse::<daruma_shared::TaskId>().unwrap().to_string())
+        .bind(json!([source]).to_string())
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let mut q = json!({"query_version":1,"resource":"tasks","scope":{"project_ids":[project]},
+        "select":["id"],"include":{"plans":{"select":["title"]}},
+        "filter":{"and":[{"field":"id","op":"eq","value":target},{"field":"dependencies.none","op":"eq","value":true}]}});
+    let (status, none) = json_post(
+        h.router.clone(),
+        &h.admin_token,
+        "/v1/query",
+        &q.to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{none}");
+    assert_eq!(none["items"], json!([]));
+    q["filter"]["and"][1]["field"] = "dependencies.satisfied".into();
+    let (status, satisfied) = json_post(
+        h.router.clone(),
+        &h.admin_token,
+        "/v1/query",
+        &q.to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{satisfied}");
+    assert_eq!(
+        satisfied["items"],
+        json!([{"id":target,"plans":[{"title":"Season"}]}])
+    );
+    q["filter"] = json!({"not":{"field":"assignee","op":"eq","value":{"self":true}}});
+    let (status, error) = json_post(
+        h.router.clone(),
+        &h.admin_token,
+        "/v1/query",
+        &q.to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{error}");
+    assert!(!error.to_string().contains("Run tournament"));
+}

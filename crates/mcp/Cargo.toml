@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 daruma-shared = { workspace = true }
+daruma-api-dto = { workspace = true }
 
 # HTTP client to daruma-server (HTTP-hop architecture for W3.2 MVP).
 reqwest = { workspace = true }
@@ -15,7 +16,7 @@ tokio-rustls = { workspace = true }
 # Async / serde
 tokio       = { workspace = true, features = ["io-util", "io-std", "rt", "rt-multi-thread", "macros", "sync", "time"] }
 serde       = { workspace = true }
-serde_json  = { workspace = true }
+serde_json  = { workspace = true, features = ["raw_value"] }
 tracing     = { workspace = true }
 anyhow      = { workspace = true }
 uuid        = { workspace = true }

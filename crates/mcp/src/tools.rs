@@ -277,6 +277,12 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
             Dom::Plans, D, C, Ann::WriteIdem,
         ),
         tool(
+            "daruma_query", "Query tasks or projects",
+            "Typed query v1. Scope is intersected with authenticated access. Requested operations must be available.",
+            daruma_api_dto::query_schema::mcp_request_schema(),
+            Dom::Tasks, F, C, Ann::Read,
+        ),
+        tool(
             "daruma_list",
             "List tasks",
             "List tasks — the default for \"what's open / inventory\"; call it first, no `daruma_healthz` preflight (a transport error means the server is down). `view=summary` rows carry id/title/status/priority/project — `daruma_get`/`view=detail` only for description or comments. `status` (default `active`): `inbox`/`todo`/`in_progress`/`in_review`/`done`/`cancelled`, a comma list, `active` (non-terminal), or `all` (the archive, very large — only if asked). `project_id`: `inbox` = no project, `all` = every project; omitted → the repo project if unambiguous, else a compact project-selection response.",
@@ -2070,6 +2076,17 @@ async fn dispatch_tool(client: &ApiClient, name: &str, arguments: Value) -> anyh
             client
                 .post_command(json!({"type":"update_task","id": id, "patch": patch}))
                 .await
+        }
+        "daruma_query" => {
+            use daruma_api_dto::query::{ProjectRow, QueryRequest, QueryResponse, Resource, TaskRow};
+            let request: QueryRequest = serde_json::from_value(arguments.clone())?;
+            let response = client.post_json("/v1/query", arguments).await?;
+            let hash = match request.resource {
+                Resource::Tasks => serde_json::from_value::<QueryResponse<TaskRow>>(response.clone())?.query_hash,
+                Resource::Projects => serde_json::from_value::<QueryResponse<ProjectRow>>(response.clone())?.query_hash,
+            };
+            anyhow::ensure!(hash == request.query_hash(), "query response hash mismatch");
+            Ok(response)
         }
         "daruma_list" => {
             let status = string_or_default(&args, "status", "active");

@@ -525,6 +525,7 @@ dependencies = [
  "daruma-shared",
  "serde",
  "serde_json",
+ "sha2",
  "uuid",
 ]
 
@@ -665,6 +666,7 @@ version = "0.4.0"
 dependencies = [
  "anyhow",
  "axum",
+ "daruma-api-dto",
  "daruma-shared",
  "reqwest",
  "serde",

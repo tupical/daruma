@@ -14,6 +14,8 @@
 pub mod command;
 pub mod mutation;
 pub mod plans;
+pub mod query;
+pub mod query_schema;
 pub mod ws;
 
 // Flat re-exports for convenience.

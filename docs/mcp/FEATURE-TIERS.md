@@ -11,7 +11,7 @@
 | domain | Core | Enhancing | Extending |
 |---|---:|---:|---:|
 | Plans | 10 | 8 | 2 |
-| Tasks | 8 | 5 | 3 |
+| Tasks | 9 | 5 | 3 |
 | Projects | 4 | 4 | 2 |
 | Admin | 0 | 5 | 2 |
 | Coordination | 0 | 24 | 1 |
@@ -24,7 +24,7 @@
 | Relations | 0 | 3 | 0 |
 | Documents | 0 | 0 | 9 |
 | History | 0 | 0 | 6 |
-| ИТОГО | 22 | 61 | 50 |
+| ИТОГО | 23 | 61 | 50 |
 
 ## Plans
 
@@ -57,6 +57,7 @@
 |---|---|---|---|---|
 | `daruma_get` | Core / основные | `default` | Get task | read |
 | `daruma_update` | Core / основные | `default` | Update task | write |
+| `daruma_query` | Core / основные | `full` | Query tasks or projects | read |
 | `daruma_list` | Core / основные | `default` | List tasks | read |
 | `daruma_search` | Extending / расширяющие | `default` | Search tasks and comments | read |
 | `daruma_lesson_recall` | Extending / расширяющие | `full` | Recall lessons | read |

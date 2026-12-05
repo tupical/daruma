@@ -86,6 +86,10 @@ fn initialize_result(instructions: &str) -> Value {
     json!({
         "protocolVersion": "2025-06-18",
         "capabilities": {
+            "experimental": { "daruma/query": { "version": 1, "profile": "full",
+                "resources": ["tasks","projects"], "related": ["projects.tasks", "tasks.plans"],
+                "requires": {"assignee":["durable_assignment_projection","verified_logical_selector_for_equality"]},
+                "unavailable": ["readiness.unblocked", "read_context"] } },
             "prompts": { "listChanged": false },
             "tools": { "listChanged": false }
         },

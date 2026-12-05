@@ -18,6 +18,7 @@ mod critique;
 pub mod downloads;
 pub mod pairing;
 mod project_scope;
+mod query;
 pub mod relations;
 pub mod shell;
 pub mod workspacegraph;
@@ -228,6 +229,10 @@ fn public_routes(state: AppState) -> Router {
 /// the capability it needs.
 fn authed_routes(state: AppState, auth_layer: AuthLayer) -> Router {
     Router::new()
+        .route(
+            "/query",
+            post(query::execute).layer(axum::extract::DefaultBodyLimit::max(32 * 1024)),
+        )
         .route("/tasks", get(list_tasks))
         .route("/tasks/{id}", get(get_task))
         .route("/tasks/{id}/submit-review", post(submit_review))
