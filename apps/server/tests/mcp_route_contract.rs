@@ -79,6 +79,7 @@ fn example(schema: &Value) -> Value {
 fn arguments(tool: &daruma_mcp::ToolDefinition) -> Value {
     let mut args = example(&tool.input_schema);
     match tool.name {
+        "daruma_query" => args["scope"]["all_visible"] = json!(true),
         "daruma_update" | "daruma_plan_upsert" => args["title"] = json!("x"),
         "daruma_audit_findings" => {
             args["project_id"] = json!("00000000-0000-0000-0000-000000000001")
@@ -90,6 +91,7 @@ fn arguments(tool: &daruma_mcp::ToolDefinition) -> Value {
             // unless `id` is given) — not expressible in the schema's flat
             // `required` array, so the generic walker above never fills them.
             args["plan"]["title"] = json!("x");
+            args["plan"]["project_id"] = json!("00000000-0000-0000-0000-000000000001");
             if let Some(tasks) = args["tasks"].as_array_mut() {
                 for task in tasks {
                     task["title"] = json!("x");
@@ -132,6 +134,7 @@ fn event_object_id(response: &Value, event_type: &str, object: &str) -> String {
 
 #[tokio::test]
 async fn every_http_tool_matches_a_server_method_and_route() {
+    const PLAN_ID: &str = "00000000-0000-0000-0000-000000000002";
     let app = test_app().await;
     let route_probe = app
         .router
@@ -154,6 +157,16 @@ async fn every_http_tool_matches_a_server_method_and_route() {
                         "id": "00000000-0000-0000-0000-000000000001",
                         "title": "x"
                     }])
+                } else if method == Method::POST
+                    && uri == "/v1/commands"
+                    && serde_json::from_slice::<Value>(&body).unwrap()["command"]["type"]
+                        == "materialize_plan"
+                {
+                    json!({"data": [{"payload": {
+                        "type": "plan_task_added",
+                        "plan_id": PLAN_ID,
+                        "task_id": "00000000-0000-0000-0000-000000000003"
+                    }}]})
                 } else {
                     json!({})
                 };
@@ -217,6 +230,15 @@ async fn every_http_tool_matches_a_server_method_and_route() {
             tool.name,
             result.err()
         );
+        if tool.name == "daruma_plan_materialize" {
+            assert!(requests
+                .iter()
+                .any(|r| r.method == Method::POST && r.uri == "/v1/commands"));
+            let graph = format!("/v1/plans/{PLAN_ID}/graph");
+            assert!(requests
+                .iter()
+                .any(|r| r.method == Method::GET && r.uri == graph));
+        }
         covered += 1;
         for request in requests {
             let replay = Request::builder()

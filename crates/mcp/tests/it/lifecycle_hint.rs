@@ -67,6 +67,11 @@ fn respond(stub: &Stub, method: &str, path: &str, body: &Value) -> (StatusCode, 
             StatusCode::OK,
             json!({"id": OTHER, "title": "closed", "status": "done", "current_claim": null}),
         ),
+        ("GET", p) if p == format!("/v1/plans/{PLAN}/graph") => (
+            StatusCode::OK,
+            json!({"nodes": ([TASK, OTHER].map(|task| json!({"task_id":task,
+                "project_id":"019e5f3f-ab10-7451-8455-6f3807545eb9"}))), "edges":[]}),
+        ),
         ("POST", "/v1/claims") => (
             StatusCode::OK,
             json!({"success": true, "event_id": "evt_1", "event_seq": 5,

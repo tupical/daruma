@@ -23,24 +23,35 @@ struct Captured {
     body: Value,
 }
 
-/// Router that records every request (any HTTP method) and returns 200 `{}`
-/// — except `GET /v1/plans/{id}`, which answers a stored plan.
+/// Record the outbound command and serve its receipt and membership projection.
 fn recording_router(capture: Arc<Mutex<Vec<Captured>>>) -> Router {
     Router::new().fallback(any(move |req: Request<Body>| {
         let capture = capture.clone();
         async move {
             let path = req.uri().path().to_string();
+            let method = req.method().clone();
+            let bytes = axum::body::to_bytes(req.into_body(), usize::MAX).await.unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            let mut captured = capture.lock().unwrap();
             let reply = match path.strip_prefix("/v1/plans/") {
-                Some(id) if req.method() == axum::http::Method::GET => json!({
+                Some("pln_1/graph") => {
+                    let command = &captured.last().unwrap().body["command"];
+                    let project = command["plan"]["project_id"].as_str().unwrap().trim_start_matches("prj_");
+                    let nodes: Vec<_> = (0..command["tasks"].as_array().unwrap().len())
+                        .map(|id| json!({"task_id":id.to_string(),"project_id":project})).collect();
+                    json!({"nodes":nodes,"edges":[]})
+                }
+                None if body["command"]["type"] == "materialize_plan" => {
+                    let events: Vec<_> = (0..body["command"]["tasks"].as_array().unwrap().len())
+                        .map(|id| json!({"payload":{"type":"plan_task_added","plan_id":"pln_1","task_id":id.to_string()}})).collect();
+                    json!({"success":true,"data":events})
+                }
+                Some(id) if method == axum::http::Method::GET => json!({
                     "plan": {"id": id, "project_id": "prj_plan", "title": "Stored plan"}
                 }),
                 _ => json!({}),
             };
-            let bytes = axum::body::to_bytes(req.into_body(), usize::MAX)
-                .await
-                .unwrap_or_default();
-            let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-            capture.lock().unwrap().push(Captured { path, body });
+            captured.push(Captured { path, body });
             (StatusCode::OK, axum::Json(reply))
         }
     }))
@@ -102,7 +113,7 @@ async fn plan_materialize_posts_materialize_plan_command() {
         }),
     )
     .await;
-    result.expect("materialize must succeed against 200 {}");
+    result.unwrap();
 
     let cap = captured
         .iter()
@@ -134,7 +145,7 @@ async fn plan_materialize_forwards_source_brief() {
         }),
     )
     .await;
-    result.expect("materialize must succeed against 200 {}");
+    result.unwrap();
 
     let cap = captured
         .iter()
@@ -395,7 +406,13 @@ async fn upsert_classifies_failed_reads_by_submission_phase() {
     server.abort();
 
     // An empty HTTP 200 command receipt cannot confirm the materialized graph.
-    let (receipt, requests) = with_recording_server(tool, input).await;
-    assert_eq!(requests[0].path, "/v1/commands");
-    assert_eq!(receipt.unwrap()["outcome"], "unconfirmed");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = ApiClient::new(format!("http://{}", listener.local_addr().unwrap()), "test");
+    let router = Router::new().fallback(|| async { axum::Json(json!({})) });
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    assert_eq!(
+        call_tool(&client, tool, input).await.unwrap()["outcome"],
+        "unconfirmed"
+    );
+    server.abort();
 }

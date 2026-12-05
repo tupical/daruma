@@ -42,6 +42,10 @@ fn stub_response(path: &str, body: &Value) -> Value {
         }
         return json!({ "success": true, "data": data });
     }
+    if path == "/v1/plans/pln_1/graph" {
+        return json!({"nodes":[{"task_id":"tsk_1","project_id":"1"},
+                               {"task_id":"tsk_2","project_id":"1"}],"edges":[]});
+    }
     if path == "/v1/commands" {
         let command = &body["command"];
         if command["type"] == "set_status" {

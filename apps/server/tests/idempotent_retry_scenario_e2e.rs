@@ -298,7 +298,7 @@ async fn materialize_shape_errors_show_working_create_and_append_arguments() {
     assert_eq!(before, after);
     let mut create = examples.remove(0);
     assert_eq!(create["plan"]["project_id"], "<project_id>");
-    create["plan"]["project_id"] = project["project_id"].clone();
+    create["plan"]["project_id"] = json!(format!(" {} ", project["project_id"].as_str().unwrap()));
     for field in ["id", "source", "git_context"] {
         create["plan"][field] = Value::Null;
     }
@@ -309,6 +309,7 @@ async fn materialize_shape_errors_show_working_create_and_append_arguments() {
     assert_eq!(append["plan"]["id"], "<plan_id>");
     append["plan"]["id"] = first["plan_id"].clone();
     append["plan"]["title"] = Value::Null;
+    append["plan"]["project_id"] = Value::Null;
     let second = call_tool(&agent, name, append).await;
     assert_eq!(first["task_ids"].as_array().unwrap().len(), 1);
     assert_eq!(second["task_ids"].as_array().unwrap().len(), 1);
@@ -324,6 +325,34 @@ async fn materialize_shape_errors_show_working_create_and_append_arguments() {
     for id in [&first["task_ids"][0], &second["task_ids"][0]] {
         assert!(members.iter().any(|task| &task["task_id"] == id));
     }
+}
+
+async fn assert_plan_members(client: &ApiClient, plan: &Value, project: &Value, expected: &[&str]) {
+    use std::collections::HashSet;
+    let ids: HashSet<_> = expected.iter().copied().collect();
+    assert_eq!(ids.len(), expected.len(), "duplicate receipt IDs");
+    let graph = call_tool(client, "daruma_plan_graph", json!({"plan_id":plan})).await;
+    let tasks = call_tool(
+        client,
+        "daruma_plan_get",
+        json!({"plan_id":plan,"view":"tasks"}),
+    )
+    .await;
+    for nodes in [&graph["nodes"], &tasks["tasks"]] {
+        let rows = nodes.as_array().unwrap();
+        assert_eq!(rows.len(), ids.len());
+        assert_eq!(
+            rows.iter()
+                .map(|r| r["task_id"].as_str().unwrap())
+                .collect::<HashSet<_>>(),
+            ids
+        );
+    }
+    assert!(graph["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|r| &r["project_id"] == project));
 }
 
 #[tokio::test]
@@ -389,20 +418,17 @@ async fn materialize_retries_replay_the_committed_batch() {
     let after = total().await.unwrap();
     assert_eq!(after - before, a["data"].as_array().unwrap().len() as i64);
     assert_eq!(after - before, 9); // source, plan, three task/member pairs, criteria evidence
-    let graph = call_tool(
-        &agent,
-        "daruma_plan_get",
-        json!({"id":a["plan_id"],"view":"tasks"}),
-    )
-    .await;
-    let members = graph["tasks"].as_array().unwrap();
-    assert_eq!(members.len(), 3);
-    for id in a["task_ids"].as_array().unwrap() {
-        assert!(members.iter().any(|t| &t["task_id"] == id), "{graph}");
-    }
+    let created: Vec<_> = a["task_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|id| id.as_str().unwrap())
+        .collect();
+    assert_plan_members(&agent, &a["plan_id"], &project["project_id"], &created).await;
     // A fresh client with only the original request can recover the lost response.
     let retry = ApiClient::new(format!("http://{addr}"), app.admin_token.clone());
     assert_eq!(call_tool(&retry, name, args.clone()).await, a);
+    assert_plan_members(&retry, &a["plan_id"], &project["project_id"], &created).await;
     let mut conflict = args.clone();
     conflict["tasks"][2]["title"] = json!("changed");
     assert!(dispatch(&retry, name, conflict)
@@ -412,13 +438,52 @@ async fn materialize_retries_replay_the_committed_batch() {
     assert_eq!(total().await.unwrap(), after);
     let append = json!({"client_command_id":uuid::Uuid::new_v4(),"plan":{"id":a["plan_id"]},
         "tasks":[{"title":"ticket","external_key":"ticket"}]});
+    for request in [&args, &append] {
+        for project_id in [json!(123), json!({}), json!([]), json!(""), json!("  ")] {
+            let mut invalid = request.clone();
+            invalid.as_object_mut().unwrap().remove("client_command_id");
+            invalid["plan"]["project_id"] = project_id;
+            let result = dispatch(&retry, name, invalid).await;
+            assert_eq!(result["isError"], true);
+            assert!(
+                result.to_string().contains("plan.project_id must be a non-empty string"),
+                "{result}"
+            );
+        }
+    }
+    assert_eq!(total().await.unwrap(), after);
+    let mut wrong_project = append.clone();
+    wrong_project["plan"]["project_id"] = json!(uuid::Uuid::new_v4());
+    assert!(dispatch(&retry, name, wrong_project)
+        .await
+        .to_string()
+        .contains("plan.project_id does not match plan.id"));
+    assert_eq!(total().await.unwrap(), after);
     let initial = call_tool(&retry, name, append.clone()).await;
+    let mut all = created.clone();
+    all.push(initial["task_ids"][0].as_str().unwrap());
+    assert_eq!(initial["plan_id"], a["plan_id"]);
+    assert_plan_members(&retry, &a["plan_id"], &project["project_id"], &all).await;
     let mut redeliver = append;
     redeliver["client_command_id"] = json!(uuid::Uuid::new_v4());
     let member = call_tool(&retry, name, redeliver.clone()).await;
     assert_eq!(member["task_ids"], initial["task_ids"]);
     let n = total().await.unwrap();
     assert_eq!(call_tool(&retry, name, redeliver.clone()).await, member);
+    assert_eq!(total().await.unwrap(), n);
+    assert_plan_members(&retry, &a["plan_id"], &project["project_id"], &all).await;
+    // Lose one membership after commit: replay must neither confirm nor repair it.
+    assert_eq!(
+        sqlx::query("DELETE FROM plan_tasks WHERE position=3")
+            .execute(&app.pool)
+            .await
+            .unwrap()
+            .rows_affected(),
+        1
+    );
+    let stale = dispatch(&retry, name, redeliver.clone()).await;
+    assert_eq!(stale["isError"], true);
+    assert!(stale.to_string().contains("missing membership"), "{stale}");
     assert_eq!(total().await.unwrap(), n);
     sqlx::query("UPDATE materialize_receipts SET expires_at=0 WHERE client_command_id=?")
         .bind(redeliver["client_command_id"].as_str().unwrap())
@@ -563,16 +628,22 @@ async fn materialize_graph_checks_both_edge_types_and_rechecks_receipts() {
     )
     .await;
     let write_only = ApiClient::new(format!("http://{addr}"), token);
-    let private = json!({"plan":{"project_id":project["project_id"],"title":"write only","separate":true,"source":{"label":"readback"}},"tasks":[{"key":"a","title":"A"}], "client_command_id":uuid::Uuid::new_v4()});
-    let failed = dispatch(&write_only, name, private.clone()).await;
-    assert!(
-        failed.to_string().contains("readback unconfirmed"),
-        "{failed}"
-    );
-    let committed = count_events().await.unwrap();
-    assert!(committed > after);
-    assert_eq!(dispatch(&write_only, name, private).await["isError"], true);
-    assert_eq!(count_events().await.unwrap(), committed);
+    for task in [json!({"key":"a","title":"A"}), json!({"title":"A"})] {
+        let request = json!({
+            "plan":{"project_id":project["project_id"],"title":"write only","separate":true,"source":{"label":"readback"}},
+            "tasks":[task], "client_command_id":uuid::Uuid::new_v4()
+        });
+        let before = count_events().await.unwrap();
+        let failed = dispatch(&write_only, name, request.clone()).await;
+        assert!(
+            failed.to_string().contains("readback unconfirmed"),
+            "{failed}"
+        );
+        let committed = count_events().await.unwrap();
+        assert!(committed > before);
+        assert_eq!(dispatch(&write_only, name, request).await["isError"], true);
+        assert_eq!(count_events().await.unwrap(), committed);
+    }
 }
 
 #[tokio::test]

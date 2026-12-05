@@ -1489,8 +1489,6 @@ async fn attach_lifecycle_hint(
     }
     let (task_id, next_tool) = match name {
         "daruma_plan_materialize" => {
-            let (plan_id, task_ids) = materialized_ids(&result, args);
-            result["task_ids"] = json!(task_ids);
             // A `claim` that granted a task continues like a drain; any other
             // outcome (or no `claim`) leaves draining as the next step.
             let claimed = result
@@ -1507,7 +1505,7 @@ async fn attach_lifecycle_hint(
                     })),
                 )
             } else {
-                let next_tool = plan_id.map(|plan_id| {
+                let next_tool = result["plan_id"].as_str().map(|plan_id| {
                     json!({"name": "daruma_plan_drain_next", "arguments": {"plan_id": plan_id}})
                 });
                 result["next_tool"] = next_tool.unwrap_or(Value::Null);
@@ -1630,18 +1628,14 @@ fn materialize_claim_body(claim: &Value) -> anyhow::Result<Value> {
 /// handed out an older task first.
 async fn claim_after_materialize(
     client: &ApiClient,
-    args: &Map<String, Value>,
+    plan_id: &str,
+    task_ids: &[String],
     body: Value,
     mut result: Value,
 ) -> Value {
     if result.get("success").and_then(Value::as_bool) == Some(false) {
         return result;
     }
-    let (plan_id, task_ids) = materialized_ids(&result, args);
-    let Some(plan_id) = plan_id else {
-        result["claim"] = json!({"outcome": "not_claimed", "reason": "no_plan_id"});
-        return result;
-    };
     let not_claimed =
         |reason: String| json!({"outcome": "not_claimed", "reason": reason, "plan_id": plan_id});
     result["claim"] = match client
@@ -1737,16 +1731,12 @@ async fn verify_materialized_graph<'a>(
     let by_key: HashMap<_, _> = tasks
         .iter()
         .zip(ids)
-        .map(|(task, id)| {
-            Ok((
-                task["key"]
-                    .as_str()
-                    .ok_or_else(|| anyhow::anyhow!("missing task key"))?,
-                id.as_str(),
-            ))
-        })
-        .collect::<anyhow::Result<_>>()?;
-    anyhow::ensure!(by_key.len() == tasks.len(), "duplicate task key");
+        .filter_map(|(task, id)| Some((task["key"].as_str()?, id.as_str())))
+        .collect();
+    anyhow::ensure!(
+        by_key.is_empty() || by_key.len() == tasks.len(),
+        "duplicate task key"
+    );
     let graph = client
         .get_json(&format!("/v1/plans/{plan_id}/graph"))
         .await?;
@@ -1757,11 +1747,13 @@ async fn verify_materialized_graph<'a>(
         .as_array()
         .ok_or_else(|| anyhow::anyhow!("missing graph edges"))?;
     let project = project_id.strip_prefix("prj_").unwrap_or(project_id);
+    let members: HashSet<_> = nodes.iter()
+        .filter(|node| node["project_id"] == project)
+        .filter_map(|node| node["task_id"].as_str())
+        .collect();
     for (task, id) in tasks.iter().zip(ids) {
         anyhow::ensure!(
-            nodes
-                .iter()
-                .any(|n| n["task_id"] == id.as_str() && n["project_id"] == project),
+            members.contains(id.as_str()),
             "missing membership in requested project for {id}"
         );
         for kind in ["depends_on", "blocks"] {
@@ -1861,6 +1853,16 @@ async fn dispatch_tool(client: &ApiClient, name: &str, arguments: Value) -> anyh
                     "`plan.id` must be a non-empty string. {MATERIALIZE_RETRY}"
                 );
             }
+            if let Some(pid) = plan_args.get("project_id").filter(|v| !v.is_null()) {
+                anyhow::ensure!(
+                    pid.as_str().is_some_and(|s| !s.trim().is_empty()),
+                    "plan.project_id must be a non-empty string. {MATERIALIZE_RETRY}"
+                );
+            }
+            let requested_project = plan_args
+                .get("project_id")
+                .and_then(Value::as_str)
+                .map(str::trim);
             let tasks = args
                 .get("tasks")
                 .and_then(|v| v.as_array())
@@ -1909,11 +1911,7 @@ async fn dispatch_tool(client: &ApiClient, name: &str, arguments: Value) -> anyh
                         .pointer("/plan/project_id")
                         .and_then(Value::as_str)
                         .ok_or_else(|| anyhow::anyhow!("plan {id}: response has no project_id"))?;
-                    if let Some(requested) = plan_args
-                        .get("project_id")
-                        .and_then(Value::as_str)
-                        .filter(|_| graph)
-                    {
+                    if let Some(requested) = requested_project {
                         anyhow::ensure!(
                             requested.strip_prefix("prj_").unwrap_or(requested)
                                 == project_id.strip_prefix("prj_").unwrap_or(project_id),
@@ -1936,7 +1934,7 @@ async fn dispatch_tool(client: &ApiClient, name: &str, arguments: Value) -> anyh
                     // NewPlan.project_id is mandatory: take it from the plan
                     // object or resolve the repo-scoped default project (same
                     // idiom as list/get).
-                    let project_id = match plan_args.get("project_id").and_then(|v| v.as_str()) {
+                    let project_id = match requested_project {
                         Some(pid) => pid.to_string(),
                         None => match resolve_project_filter(client, &args, false, false, true)
                             .await?
@@ -1982,34 +1980,32 @@ async fn dispatch_tool(client: &ApiClient, name: &str, arguments: Value) -> anyh
                 .post_command_with_id(command, key)
                 .await
                 .map_err(MaterializeWriteError)?;
-            if graph {
-                let (plan_id, task_ids) = materialized_ids(&result, &args);
-                let plan_id = plan_id.ok_or_else(|| {
-                    MaterializeWriteError(anyhow::anyhow!(
-                        "materialize readback unconfirmed: missing plan ID"
+            let (plan_id, task_ids) = materialized_ids(&result, &args);
+            let plan_id = plan_id.ok_or_else(|| {
+                MaterializeWriteError(anyhow::anyhow!(
+                    "materialize readback unconfirmed: missing plan ID"
+                ))
+            })?;
+            if let Some(expected) = plan_args.get("id").and_then(Value::as_str) {
+                if expected.strip_prefix("pln_").unwrap_or(expected)
+                    != plan_id.strip_prefix("pln_").unwrap_or(&plan_id)
+                {
+                    return Err(MaterializeWriteError(anyhow::anyhow!(
+                        "materialize readback unconfirmed: unexpected plan ID"
                     ))
-                })?;
-                if let Some(expected) = plan_args.get("id").and_then(Value::as_str) {
-                    if expected.strip_prefix("pln_").unwrap_or(expected)
-                        != plan_id.strip_prefix("pln_").unwrap_or(&plan_id)
-                    {
-                        return Err(MaterializeWriteError(anyhow::anyhow!(
-                            "materialize readback unconfirmed: unexpected plan ID"
-                        ))
-                        .into());
-                    }
+                    .into());
                 }
-                let ids = verify_materialized_graph(client, &plan_id, &project_id, tasks, &task_ids).await
-                    .map_err(|error| MaterializeWriteError(anyhow::anyhow!("materialize readback unconfirmed after command response for plan {plan_id}: {error}; inspect the plan or replay the original client_command_id")))?;
+            }
+            let ids = verify_materialized_graph(client, &plan_id, &project_id, tasks, &task_ids).await
+                .map_err(|error| MaterializeWriteError(anyhow::anyhow!("materialize readback unconfirmed after command response for plan {plan_id}: {error}; inspect the plan or replay the original client_command_id")))?;
+            if graph {
                 result["task_ids_by_key"] = json!(ids);
-                result["plan_id"] = json!(plan_id);
-                result["task_ids"] = json!(task_ids);
             }
-            if let Some(id) = materialized_ids(&result, &args).0 {
-                attach_critique(client, &id, key, &mut result).await;
-            }
+            result["plan_id"] = json!(plan_id);
+            result["task_ids"] = json!(task_ids);
+            attach_critique(client, &plan_id, key, &mut result).await;
             match claim {
-                Some(claim) => Ok(claim_after_materialize(client, &args, claim, result).await),
+                Some(claim) => Ok(claim_after_materialize(client, &plan_id, &task_ids, claim, result).await),
                 None => Ok(result),
             }
         }
