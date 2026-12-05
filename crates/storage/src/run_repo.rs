@@ -596,6 +596,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn upgrade_preserves_reason_only_steps_and_projects_typed_failures() {
+        let db = Db::memory().await.unwrap();
+        let mut previous = sqlx::migrate!("./migrations");
+        previous.migrations.to_mut().retain(|m| m.version < 72);
+        previous.run(db.pool()).await.unwrap();
+        let insert =
+            "INSERT INTO run_steps(run_id,task_id,started_at,outcome) VALUES('r','t','now',?)";
+        let legacy = r#"{"kind":"failed","reason":"already recorded"}"#;
+        sqlx::query(insert)
+            .bind(legacy)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        db.migrate().await.unwrap();
+        let row: (String, Option<String>, Option<i64>) =
+            sqlx::query_as("SELECT outcome,error_code,attempt FROM run_steps")
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(row, (legacy.to_owned(), None, None));
+        let typed = r#"{"kind":"failed","reason":"no reply","error_code":"timeout","stage":"search","attempt":2,"cost_metrics":{"calls_reserved":2}}"#;
+        sqlx::query(insert)
+            .bind(typed)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        let row: (String, String, i64, i64) = sqlx::query_as(
+            "SELECT error_code,stage,attempt,json_extract(cost_metrics,'$.calls_reserved') FROM run_steps WHERE error_code IS NOT NULL",
+        ).fetch_one(db.pool()).await.unwrap();
+        assert_eq!(row, ("timeout".into(), "search".into(), 2, 2));
+    }
+
+    #[tokio::test]
     async fn run_start_and_get() {
         let (_db, repo) = make_repo().await;
         let run_id = RunId::new();

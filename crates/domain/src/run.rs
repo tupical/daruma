@@ -16,6 +16,38 @@ pub enum RunStatus {
     Aborted,
 }
 
+/// Stable failure categories shared by step writers and timeline readers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepErrorCode {
+    Timeout,
+    Auth,
+    Balance,
+    Parse,
+    Llm,
+    Unavailable,
+    Budget,
+    UnknownOutcome,
+}
+
+/// Measured request reservations, including calls with an unknown billing outcome.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct StepCostMetrics {
+    pub calls_reserved: u32,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct StepFailure {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<StepErrorCode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<std::num::NonZeroU32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_metrics: Option<StepCostMetrics>,
+}
+
 /// Terminal outcome of a Run step or Run.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -28,6 +60,8 @@ pub enum RunOutcome {
     Skipped,
     Failed {
         reason: String,
+        #[serde(flatten)]
+        detail: StepFailure,
     },
 }
 
@@ -171,6 +205,7 @@ mod tests {
     #[test]
     fn run_outcome_failed_roundtrip_serde() {
         let outcome = RunOutcome::Failed {
+            detail: Default::default(),
             reason: "out of context".to_string(),
         };
         let json = serde_json::to_string(&outcome).unwrap();

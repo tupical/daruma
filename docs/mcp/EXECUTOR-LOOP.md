@@ -64,6 +64,12 @@ repeat from plan_progress
 | 9 | goto 2 | |
 | ∞ | `daruma_run_complete` | When plan drained |
 
+For a failed step, keep the human-readable `reason`. Workers can also supply
+`error_code` (timeout, auth, balance, parse, llm, unavailable, budget, unknown_outcome),
+`stage`, the one-based `attempt`, and `cost_metrics.calls_reserved` (request count).
+The timeline returns these fields in `outcome`. Migration 0072 exposes the same
+values as generated SQLite columns. Existing reason-only outcomes yield NULL columns.
+
 Step 4 is not optional. `run_finish_step` without an open step for that task
 records an attempt that starts at the finish timestamp, so the `complete` of
 step 7 lies before the attempt and `run_complete` rejects the run with 409

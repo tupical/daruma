@@ -130,7 +130,7 @@ async fn timeline_reports_steps_notes_and_outcomes() {
         &token,
         &format!("/v1/runs/{run_id}/step/finish"),
         &format!(
-            r#"{{"task_id":"{}","outcome":{{"kind":"failed","reason":"out of context"}}}}"#,
+            r#"{{"task_id":"{}","outcome":{{"kind":"failed","reason":"out of context","error_code":"timeout","stage":"search","attempt":2,"cost_metrics":{{"calls_reserved":2}}}}}}"#,
             task_fail.as_uuid()
         ),
     )
@@ -182,6 +182,10 @@ async fn timeline_reports_steps_notes_and_outcomes() {
         s1["task_id"].as_str().unwrap(),
         task_fail.as_uuid().to_string()
     );
+    assert_eq!(s1["outcome"]["cost_metrics"]["calls_reserved"], 2);
+    assert_eq!(s1["outcome"]["attempt"], 2);
+    assert_eq!(s1["outcome"]["stage"], "search");
+    assert_eq!(s1["outcome"]["error_code"], "timeout");
     assert_eq!(s1["outcome"]["kind"].as_str().unwrap(), "failed");
     assert_eq!(
         s1["outcome"]["reason"].as_str().unwrap(),

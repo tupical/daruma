@@ -1660,6 +1660,7 @@ mod tests {
                 run_id: RunId::new(),
                 task_id: TaskId::new(),
                 outcome: RunOutcome::Failed {
+                    detail: Default::default(),
                     reason: "timed out".into(),
                 },
                 at: time::now(),

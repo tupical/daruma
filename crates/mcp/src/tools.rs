@@ -4989,6 +4989,10 @@ fn schema_run_finish_step() -> Value {
                         "type":"string",
                         "enum":["done","skipped","failed","superseded"]
                     },
+                    "stage": {"type":"string"},
+                    "attempt": {"type":"integer","minimum":1,"maximum":4294967295u64},
+                    "cost_metrics": {"type":"object","properties":{"calls_reserved":{"type":"integer","minimum":0,"maximum":4294967295u64}},"required":["calls_reserved"]},
+                    "error_code": {"enum":["timeout","auth","balance","parse","llm","unavailable","budget","unknown_outcome"]},
                     "reason": {
                         "type":"string",
                         "description":"Required with kind=failed: the first line of the real error (build/test/tool output), not a paraphrase — repeated identical reasons are how the server detects a stuck loop."

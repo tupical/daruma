@@ -344,6 +344,7 @@ async fn runs_without_steps_or_with_failed_steps_stay_compatible() {
         run_id,
         task_id,
         RunOutcome::Failed {
+            detail: Default::default(),
             reason: "error[E0308]: mismatched types".into(),
         },
     )
