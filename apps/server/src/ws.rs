@@ -205,7 +205,9 @@ async fn handle_socket(
     //    the refusal instead of whatever was still queued.
     let write_hub = state.hub.clone();
     let write_store = state.auth_store.clone();
+    let (sent, mut hello_sent) = tokio::sync::oneshot::channel();
     let write_task = tokio::spawn(async move {
+        let mut first_frame = Some(sent);
         while let Some(msg) = out_rx.recv().await {
             if let Some(refusal) =
                 current_refusal(&write_hub, &write_store, device_id, token_id).await
@@ -217,6 +219,9 @@ async fn handle_socket(
             }
             if ws_sink.send(msg).await.is_err() {
                 break;
+            }
+            if let Some(sent) = first_frame.take() {
+                let _ = sent.send(());
             }
         }
     });
@@ -234,8 +239,16 @@ async fn handle_socket(
     let mut awaiting_pong = false;
 
     // 8. Main read loop.
+    // Queuing Hello is not admission: the writer can still replace it with a refusal.
+    let mut admitted = false;
     loop {
         tokio::select! {
+            result = &mut hello_sent, if !admitted => {
+                if result.is_err() {
+                    break;
+                }
+                admitted = true;
+            }
             // The hub latch decides: `recv` is only a wake-up, and a lagged
             // receiver wakes without the id it missed.
             _ = revocations.recv() => {
@@ -266,7 +279,7 @@ async fn handle_socket(
             }
 
             // ── incoming WS frame ────────────────────────────────────────────
-            maybe_msg = ws_stream.next() => {
+            maybe_msg = ws_stream.next(), if admitted => {
                 let Some(Ok(msg)) = maybe_msg else { break };
                 // `select!` may pick this branch over a pending revocation,
                 // and a revoke that skipped this hub is only in the token row.
@@ -369,7 +382,7 @@ async fn handle_socket(
     }
     drop(out_tx);
     let _ = tokio::time::timeout(Duration::from_secs(1), write_task).await;
-    if latched_refusal(&state.hub, device_id, token_id).is_some() {
+    if !admitted || latched_refusal(&state.hub, device_id, token_id).is_some() {
         drain_refused(&mut ws_stream).await;
     }
 }

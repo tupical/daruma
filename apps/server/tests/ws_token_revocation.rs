@@ -480,6 +480,36 @@ async fn hello_held_past_the_admission_check_is_replaced_by_the_refusal() {
     assert!(!project_exists(&app, "sent before hello").await);
 }
 
+#[tokio::test]
+async fn token_store_failure_before_hello_closes_with_buffered_input() {
+    let app = test_app().await;
+    let token = mint(&app, None).await;
+    let server = serve_instrumented(&app, &token, Barrier::armed(2), Barrier::idle()).await;
+    let (mut sink, mut stream) = connect(server.addr, &token.plaintext).await;
+    server.before_get.wait_reached().await;
+    sink.send(subscribe_frame()).await.unwrap();
+    server.fail_get.store(true, Ordering::SeqCst);
+    server.before_get.release();
+
+    read_until_closed(&mut stream)
+        .await
+        .assert_refused("auth_storage", 1011);
+}
+
+#[tokio::test]
+async fn buffered_subscription_survives_successful_hello() {
+    let app = test_app().await;
+    let token = mint(&app, None).await;
+    let server = serve_instrumented(&app, &token, Barrier::armed(2), Barrier::idle()).await;
+    let (mut sink, mut stream) = connect(server.addr, &token.plaintext).await;
+    server.before_get.wait_reached().await;
+    sink.send(subscribe_frame()).await.unwrap();
+    server.before_get.release();
+
+    next_of_type(&mut stream, "hello").await;
+    next_of_type(&mut stream, "snapshot").await;
+}
+
 // ── A revoke the hub never saw ────────────────────────────────────────────────
 
 #[tokio::test]
