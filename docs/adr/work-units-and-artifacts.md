@@ -6,6 +6,12 @@ Accepted as the P0 spec for the "WorkUnit + Artifact Ownership coordination
 layer" plan. Locks terminology and the load-bearing decisions before any
 code; later phases (P1–P7) implement against this document.
 
+Narrow amendment (2026-12-23, MCPBox ADR-0014): the Artifact Registry record
+in Daruma is a reference `{uri, version, owner product, receipt}`; the
+producer owns the artifact body and its lifecycle `proposed → … → verified →
+deprecated`. A handoff of a result requires the owner's link with a version,
+not the body. Leases, fencing and handoff gates remain in Daruma unchanged.
+
 ## Context
 
 Daruma already coordinates parallel agents at two levels: atomic task
@@ -30,7 +36,7 @@ This layer moves contention from task-level to artifact/resource-level.
 |------|------------|
 | **Stage** | A phase of a larger effort. **Decision: Stage = `Plan` with `parent_plan_id`** — `plans.parent_plan_id` and the `ParentPlan` WorkspaceGraph edge already exist; there is **no new Stage table**. |
 | **WorkUnit** | The minimal dispatchable unit of work, subordinate to a task (`task_id`), optionally attached to a stage plan (`stage_plan_id`). Statuses: `todo → ready → in_progress → blocked → review → done / cancelled`. |
-| **Artifact** | A named, versioned result of work (API contract, DB schema, doc, test suite, UI component, file group) registered in the Artifact Registry with its own lifecycle: `proposed → draft → reviewed → approved → implemented → verified → deprecated`. |
+| **Artifact** | A named, versioned result of work (API contract, DB schema, doc, test suite, UI component, file group). The Artifact Registry entry in Daruma is a reference record `{uri, version, owner product, receipt}`; the producer product owns the body and the lifecycle `proposed → draft → reviewed → approved → implemented → verified → deprecated` (amended by MCPBox ADR-0014, 2026-12-23). |
 | **Handoff** | A first-class contract between two work units: required artifacts + required artifact state + acceptance checklist. Gates dispatch of the receiving unit. |
 | **Lease (mode)** | A TTL'd reservation on a resource URI. Modes: `exclusive` (one holder), `shared_read` (many readers coexist), `review` (conflicts with writes), `intent` (advisory, never hard-blocks). |
 | **Fencing token** | A per-resource monotonic counter issued at lease acquisition. Writes carry the token; a stale holder's write with an outdated token is rejected. |
