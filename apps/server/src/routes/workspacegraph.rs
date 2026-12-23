@@ -227,6 +227,7 @@ async fn linked_context(
             owner_ref: owner,
             is_foreign: owner.is_foreign(auth.user_principal().map(|u| u.as_uuid())),
             access_via,
+            owner_link: None,
         };
         let row = json!({"id":id,"kind":kind,"title":title,"body":body,"read_context":context});
         let more = index + 1 < rows.len();

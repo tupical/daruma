@@ -1005,7 +1005,7 @@ async fn get_task(
     if let Some(root) = root.root_task_id {
         use daruma_api_dto::query::{AccessVia, OwnerRef, ReadContext, RootRef};
         response["read_context"] = json!(ReadContext { root_ref: RootRef::Task(root), owner_ref: OwnerRef::Unknown,
-            is_foreign: None, access_via: if root == task_id {AccessVia::Root} else {AccessVia::LinkedContext} });
+            is_foreign: None, access_via: if root == task_id {AccessVia::Root} else {AccessVia::LinkedContext}, owner_link: None });
     }
     response["current_claim"] = requester_claim_projection(&mut *tx, current_claim, auth.agent_id)
         .await
@@ -6537,6 +6537,7 @@ async fn get_plan(
             owner_ref,
             is_foreign: owner_ref.is_foreign(auth.user_principal().map(|id| id.as_uuid())),
             access_via: AccessVia::LinkedContext,
+            owner_link: None,
         };
         return Ok(Json(json!({"plan": plan,"read_context":context})));
     }
@@ -9213,6 +9214,7 @@ async fn get_document(
             owner_ref: OwnerRef::Workspace,
             is_foreign: None,
             access_via: AccessVia::DocumentTask,
+            owner_link: None,
         })
     } else {
         require_project_scope(&auth, Some(doc.project_id))?;

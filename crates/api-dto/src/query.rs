@@ -686,6 +686,42 @@ pub struct ReadContext {
     #[serde(deserialize_with = "Option::deserialize")]
     pub is_foreign: Option<bool>,
     pub access_via: AccessVia,
+    /// Versioned link to the product that owns the target body, when the
+    /// context reaches it through a cross-product reference (P2). Absent for
+    /// root-local reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_link: Option<OwnerLink>,
+}
+
+/// Direction of an owner link relative to the read root.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkDirection {
+    Incoming,
+    Outgoing,
+}
+
+/// Outcome of the caller's access check on the link target.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetAccess {
+    Verified,
+    Denied,
+    Unavailable,
+}
+
+/// A versioned reference to an entity whose body belongs to another product.
+/// The owner keeps the entity; Daruma only carries the identity, version,
+/// relation kind, direction and the checked access outcome.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct OwnerLink {
+    pub owner: String,
+    pub id: String,
+    pub version: Option<String>,
+    pub relation: String,
+    pub direction: LinkDirection,
+    pub target_access: TargetAccess,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
@@ -1122,5 +1158,29 @@ mod tests {
     fn rejects_unknown_filter_field() {
         let request = r#"{"query_version":1,"resource":"tasks","scope":{"all_visible":true},"filter":{"field":"invented","op":"eq","value":true}}"#;
         assert!(serde_json::from_str::<QueryRequest>(request).is_err());
+    }
+}
+
+#[cfg(test)]
+mod owner_link_tests {
+    use super::*;
+    #[test]
+    fn read_context_accepts_legacy_shape_and_carries_versioned_link() {
+        let id = uuid::Uuid::new_v4();
+        let legacy = serde_json::json!({"owner_ref":{"kind":"user","id":id},"root_ref":{"task":id},
+            "is_foreign":false,"access_via":"plan_knowledge"});
+        let parsed: ReadContext = serde_json::from_value(legacy).unwrap();
+        assert!(parsed.owner_link.is_none());
+        assert!(serde_json::to_value(&parsed).unwrap().get("owner_link").is_none());
+
+        let linked = serde_json::json!({"owner_ref":{"kind":"workspace"},"root_ref":{"task":id},
+            "is_foreign":null,"access_via":"plan_knowledge",
+            "owner_link":{"owner":"kioku","id":"k-1","version":"2026-12-23T00:00:00Z",
+            "relation":"plan_knowledge","direction":"outgoing","target_access":"verified"}});
+        let parsed: ReadContext = serde_json::from_value(linked).unwrap();
+        let link = parsed.owner_link.unwrap();
+        assert_eq!(link.owner, "kioku");
+        assert_eq!(link.direction, LinkDirection::Outgoing);
+        assert_eq!(link.target_access, TargetAccess::Verified);
     }
 }
