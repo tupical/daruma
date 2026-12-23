@@ -18,6 +18,8 @@ use common::{json_get, json_post, spawn_server, test_app};
 fn artifact(uri: &str, project_id: Option<ProjectId>) -> Artifact {
     let now = chrono::Utc::now();
     Artifact {
+        content_state: Default::default(),
+        owner_link: None,
         id: ArtifactId::new(),
         uri: uri.to_string(),
         title: format!("Artifact {uri}"),

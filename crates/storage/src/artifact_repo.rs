@@ -4,7 +4,10 @@
 //! Validates fencing tokens on `ArtifactWriteCommitted` so a stale holder
 //! cannot commit writes after losing its lease.
 
-use crate::{parse_ts, WorkLeaseRepo};
+use crate::{
+    content::{resolve, storage},
+    parse_ts, WorkLeaseRepo,
+};
 use daruma_domain::{
     Artifact, ArtifactRelation, ArtifactRelationKind, ArtifactStatus, RoleArtifact,
     RoleArtifactStatus,
@@ -25,21 +28,27 @@ impl ArtifactRepo {
     // ── queries ────────────────────────────────────────────────────────────────
 
     pub async fn get(&self, id: ArtifactId) -> Result<Option<Artifact>> {
-        let row = sqlx::query(&select_sql("WHERE id = ?"))
+        let row = sqlx::query(&select_sql("WHERE id = ?", false))
             .bind(id.to_string())
             .fetch_optional(&self.pool)
             .await
             .map_err(|e| CoreError::storage(e.to_string()))?;
-        row.as_ref().map(row_to_artifact).transpose()
+        Ok(self
+            .read_rows(row.into_iter().collect(), false)
+            .await?
+            .pop())
     }
 
     pub async fn get_by_uri(&self, uri: &str) -> Result<Option<Artifact>> {
-        let row = sqlx::query(&select_sql("WHERE uri = ?"))
+        let row = sqlx::query(&select_sql("WHERE uri = ?", false))
             .bind(uri)
             .fetch_optional(&self.pool)
             .await
             .map_err(|e| CoreError::storage(e.to_string()))?;
-        row.as_ref().map(row_to_artifact).transpose()
+        Ok(self
+            .read_rows(row.into_iter().collect(), false)
+            .await?
+            .pop())
     }
 
     /// List artifacts, optionally scoped to a project, task, and/or status.
@@ -54,6 +63,18 @@ impl ArtifactRepo {
         task_id: Option<TaskId>,
         status: Option<ArtifactStatus>,
         include_superseded: bool,
+    ) -> Result<Vec<Artifact>> {
+        self.list_content(project_id, task_id, status, include_superseded, false)
+            .await
+    }
+
+    pub async fn list_content(
+        &self,
+        project_id: Option<ProjectId>,
+        task_id: Option<TaskId>,
+        status: Option<ArtifactStatus>,
+        include_superseded: bool,
+        metadata_only: bool,
     ) -> Result<Vec<Artifact>> {
         let mut conditions: Vec<&str> = Vec::new();
         if project_id.is_some() {
@@ -73,7 +94,7 @@ impl ArtifactRepo {
             format!("WHERE {} ORDER BY created_at", conditions.join(" AND "))
         };
 
-        let sql = select_sql(&filter);
+        let sql = select_sql(&filter, metadata_only);
         let mut q = sqlx::query(&sql);
         if let Some(p) = project_id {
             q = q.bind(p.to_string());
@@ -90,7 +111,7 @@ impl ArtifactRepo {
             .await
             .map_err(|e| CoreError::storage(e.to_string()))?;
 
-        rows.iter().map(row_to_artifact).collect()
+        self.read_rows(rows, metadata_only).await
     }
 
     /// Role artifacts of one task (ADR-0011 п.3), optionally narrowed to a
@@ -103,6 +124,17 @@ impl ArtifactRepo {
         kind: Option<&str>,
         status: Option<RoleArtifactStatus>,
     ) -> Result<Vec<Artifact>> {
+        self.list_roles(task_id, role, kind, status, false).await
+    }
+
+    pub async fn list_roles(
+        &self,
+        task_id: TaskId,
+        role: Option<&str>,
+        kind: Option<&str>,
+        status: Option<RoleArtifactStatus>,
+        metadata_only: bool,
+    ) -> Result<Vec<Artifact>> {
         let mut conditions = vec!["role IS NOT NULL", "task_id = ?"];
         if role.is_some() {
             conditions.push("role = ?");
@@ -113,10 +145,13 @@ impl ArtifactRepo {
         if status.is_some() {
             conditions.push("role_status = ?");
         }
-        let sql = select_sql(&format!(
-            "WHERE {} ORDER BY role, role_kind, role_generation",
-            conditions.join(" AND ")
-        ));
+        let sql = select_sql(
+            &format!(
+                "WHERE {} ORDER BY role, role_kind, role_generation",
+                conditions.join(" AND ")
+            ),
+            metadata_only,
+        );
         let mut q = sqlx::query(&sql).bind(task_id.to_string());
         if let Some(r) = role {
             q = q.bind(r);
@@ -131,7 +166,74 @@ impl ArtifactRepo {
             .fetch_all(&self.pool)
             .await
             .map_err(|e| CoreError::storage(e.to_string()))?;
-        rows.iter().map(row_to_artifact).collect()
+        self.read_rows(rows, metadata_only).await
+    }
+
+    async fn read_rows(
+        &self,
+        rows: Vec<sqlx::sqlite::SqliteRow>,
+        metadata: bool,
+    ) -> Result<Vec<Artifact>> {
+        let mut conn = self.pool.acquire().await.map_err(storage)?;
+        let mut items = Vec::with_capacity(rows.len());
+        for row in rows {
+            items.push(Self::read_on(&mut conn, &row, metadata).await?)
+        }
+        Ok(items)
+    }
+
+    pub async fn get_on(conn: &mut sqlx::SqliteConnection, id: &str) -> Result<Artifact> {
+        let row = sqlx::query(&select_sql("WHERE id=?", false))
+            .bind(id)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(storage)?;
+        Self::read_on(conn, &row, false).await
+    }
+
+    async fn read_on(
+        conn: &mut sqlx::SqliteConnection,
+        row: &sqlx::sqlite::SqliteRow,
+        metadata: bool,
+    ) -> Result<Artifact> {
+        let mut item = row_to_artifact(row)?;
+        let project = row.get::<Option<&str>, _>("project_id").unwrap_or_default();
+        let id = row.get::<&str, _>("id");
+        let mut payload = row
+            .get::<Option<String>, _>("role_payload_json")
+            .unwrap_or_default();
+        let body = if item.role_artifact.is_some() {
+            resolve(
+                conn,
+                project,
+                id,
+                "description",
+                &mut item.description,
+                None,
+                metadata,
+            )
+            .await?;
+            &mut payload
+        } else {
+            &mut item.description
+        };
+        (item.content_state, item.owner_link) = resolve(
+            conn,
+            project,
+            id,
+            "current",
+            body,
+            Some(&item.uri),
+            metadata,
+        )
+        .await?;
+        if let Some(role) = &mut item.role_artifact {
+            if !payload.is_empty() {
+                role.payload =
+                    serde_json::from_str(&payload).map_err(|e| CoreError::serde(e.to_string()))?
+            }
+        }
+        Ok(item)
     }
 
     /// Next generation for `(task_id, role, kind)`: one past the highest
@@ -381,11 +483,16 @@ impl ArtifactRepo {
 
 // ── row helpers ────────────────────────────────────────────────────────────────
 
-fn select_sql(filter: &str) -> String {
+fn select_sql(filter: &str, metadata: bool) -> String {
+    let (description, payload) = if metadata {
+        ("substr(description,1,1)", "substr(role_payload_json,1,1)")
+    } else {
+        ("description", "role_payload_json")
+    };
     format!(
-        "SELECT id, uri, title, description, status, owner_agent_id, task_id, project_id, \
+        "SELECT id, uri, title, {description} AS description, status, owner_agent_id, task_id, project_id, \
          version, last_write_token, created_at, updated_at, \
-         role, role_kind, role_generation, role_status, role_payload_json FROM artifacts {filter}"
+         role, role_kind, role_generation, role_status, {payload} AS role_payload_json FROM artifacts {filter}"
     )
 }
 
@@ -410,7 +517,7 @@ fn row_to_artifact(r: &sqlx::sqlite::SqliteRow) -> Result<Artifact> {
         None => None,
         Some(role) => {
             let status_s: String = col::<Option<String>>(r, "role_status")?.unwrap_or_default();
-            let payload: Option<String> = col(r, "role_payload_json")?;
+
             Some(RoleArtifact {
                 role,
                 kind: col::<Option<String>>(r, "role_kind")?.unwrap_or_default(),
@@ -418,16 +525,14 @@ fn row_to_artifact(r: &sqlx::sqlite::SqliteRow) -> Result<Artifact> {
                 status: RoleArtifactStatus::parse(&status_s).ok_or_else(|| {
                     CoreError::serde(format!("unknown role artifact status: {status_s}"))
                 })?,
-                payload: payload
-                    .map(|p| serde_json::from_str(&p))
-                    .transpose()
-                    .map_err(|e| CoreError::serde(e.to_string()))?
-                    .unwrap_or_default(),
+                payload: Default::default(),
             })
         }
     };
 
     Ok(Artifact {
+        content_state: Default::default(),
+        owner_link: None,
         id: id
             .parse()
             .map_err(|e: uuid::Error| CoreError::serde(e.to_string()))?,
@@ -509,6 +614,8 @@ mod tests {
     fn sample_artifact(uri: &str) -> Artifact {
         let now = chrono::Utc::now();
         Artifact {
+            content_state: Default::default(),
+            owner_link: None,
             id: ArtifactId::new(),
             uri: uri.to_string(),
             title: format!("Artifact {uri}"),

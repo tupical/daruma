@@ -4,7 +4,7 @@ intent: reference
 owner: Daruma
 status: active
 source_of_truth: docs/guides/mcp-client.md
-last_verified: '2026-12-05'
+last_verified: '2026-12-23'
 ---
 
 # MCP client local data (`daruma mcp`)
@@ -19,6 +19,7 @@ files for the client live under a single directory:
                      # then renamed to workspaces.json.migrated
   data/              # server SQLite (default DARUMA_DATA_DIR)
     daruma.sqlite
+    daruma.sqlite.archive.sqlite  # created on the first archive write
     bootstrap.token
 ```
 
@@ -399,7 +400,7 @@ token's project scope. Daruma does not contact the source.
 
 Pass an optional string `expected_version` to `daruma_workspacegraph_context`
 with `view=linked` or to `daruma_doc_get` with `root_task_id`. The comparison
-applies independently to each returned document. Its `version` is the current
+applies independently to each locally owned document. Its `version` is the current
 record revision as a string. Renaming, freezing or archiving the document also
 changes this revision. A known revision is `current` when the pin matches or
 is omitted, and `stale` when it differs. Both resolutions return the current
@@ -408,5 +409,65 @@ revision. A missing revision gives `version: null` and `resolution: "unverified"
 Artifact versions are caller-supplied labels and always remain `unverified`,
 even when the label matches the pin. Tasks, comments, plans and source links
 have no confirmed version and are also `unverified`. The `unavailable` state
-means the owner did not respond. Links grant no access. An unreadable item
+means the requested body could not be read. Links grant no access. An unreadable item
 and its link are omitted just like a missing item.
+
+### Reading document and artifact bodies
+
+`daruma_doc_get` preserves the string `document.content`. Check `content_state`
+before using it. Daruma returns non-empty local text first (`local`), then a
+verified archive copy (`archived`). It never fetches an external URI. A failed
+read returns `unavailable`, an empty string and MCP `incomplete: true`. The
+context link then reports `resolution: "unavailable"`. This read does not
+advance the read counter or justify a read receipt.
+
+Pass `metadata_only: true` to `daruma_doc_list`, `daruma_artifact_list` or
+`daruma_role_artifact_list`, or `metadata_only=true` on the
+HTTP document, artifact or role-artifact list. Body fields are empty or null.
+The state describes the recorded source, including `external` for an external
+reference without local bytes. A metadata response proves no body was read.
+Lists return bodies by default.
+
+The item's `owner_link` contains `owner`, `uri`, `version`, `sha256` and
+`state`. It is null when ownership is unknown. Only a valid `file://` artifact
+URI implies Git. Document kinds, audit labels and `env://` imply no owner.
+For a linked body, `read_context.owner_link` keeps the relationship and uses
+the owner's URI as its ID. Owner versions are unverified labels. A document
+rule with `min_version: "latest"` requires an exact external version or the
+current local revision for a Daruma document. An unknown version on a known
+document blocks the rule.
+
+### Preparing the isolated archive
+
+Use the HTTP routes below under `/v1/projects/{project_id}`. D1 keeps existing
+writers and original bodies.
+
+* `POST /owner-link` requires ProjectWrite and, for documents, DocumentWrite.
+  Send `{"kind":"document","id":"<id>","link":{"owner":"git","uri":"file://docs/spec.md","version":"<commit>","sha256":"<64 hex digits>"}}`.
+  For `kind: "artifact"` hash the stored role JSON bytes or the plain artifact
+  description. Hash the exact UTF-8 body with SHA-256 whenever Daruma holds it.
+  Use credential-free URIs without query or fragment. Allowed external owners
+  are `git`, `shirabe`, `bunko`, `meisei`, `kioku` and `producer`.
+* Admins call `POST /archive/prepare` with `{}` for a preview. Send
+  `{"dry_run":false,"limit":50}` to copy unowned bodies, including both sides
+  of each revision. Pass `report.next_cursor` as `cursor` until null. The
+  limit is 1–200 body slots. Review counters and `report.failures` on each page.
+  The archive commits before the workspace link. Retry interrupted pages safely.
+* Run `POST /archive/verify` from the first page with the same pagination.
+  It rereads each linked copy, checks its digest, URI and any remaining local
+  bytes. Repeat preparation after concurrent edits. Only the server issues
+  `archive://sha256/<hash>`. Use `GET /archive/{hash}` with the source project's
+  read access. Missing and inaccessible copies both return 404.
+
+Back up the workspace DB and its sibling `<database-path>.archive.sqlite` as
+a pair with writes paused, using SQLite backups or a clean shutdown. Restore
+both together and verify every project before resuming migration. In-memory
+workspaces have a separate volatile archive.
+
+Before D2, confirm owner versions or verified copies for all bodies, resolve
+failed pages and test recovery without local text. Account for all four
+document copies in the removal and replay checks — `documents.content`,
+`entity_versions` snapshots and diffs, document create/replace/append event
+payloads, and `workspacegraph_nodes.text` with its FTS index. Check artifact
+descriptions and `role_payload_json` separately. Archive preparation alone
+leaves those copies intact.

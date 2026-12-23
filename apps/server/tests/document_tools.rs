@@ -533,3 +533,226 @@ async fn doc_lifecycle_and_task_link_roundtrip() {
     let doc = call_tool(&client, "daruma_doc_get", json!({ "document_id": doc_id })).await;
     assert!(doc["document"].get("task_id").is_none(), "got: {doc}");
 }
+
+#[tokio::test]
+async fn archived_document_survives_local_removal_and_task_closure() {
+    use common::{json_get, json_post};
+    let app = test_app().await;
+    let addr = spawn_server(&app).await;
+    let token = &app.admin_token;
+    let client = ApiClient::new(format!("http://{addr}"), token.clone());
+    let pid = create_project_via_mcp(&client, "Archive").await;
+    let other = create_project_via_mcp(&client, "Other").await;
+    let task = create_task_via_mcp(&client, &pid, "anchor").await;
+    let doc = create_doc_via_mcp_for_task(&client, &pid, "interview", "Review", &task).await;
+    let args = json!({"document_id":doc,"root_task_id":task});
+    let missing = call_tool(&client, "daruma_doc_get", args.clone()).await;
+    assert_eq!(missing["incomplete"], true);
+    assert_eq!(missing["document"]["content_state"], "unavailable");
+    assert_eq!(
+        missing["read_context"]["owner_link"]["resolution"],
+        "unavailable"
+    );
+    assert_eq!(missing["document"]["owner_link"], Value::Null);
+    assert_eq!(
+        app.state
+            .documents
+            .get(doc.parse().unwrap())
+            .await
+            .unwrap()
+            .unwrap()
+            .read_count,
+        0
+    );
+    call_tool(
+        &client,
+        "daruma_doc_replace",
+        json!({"document_id":doc,"content":"first"}),
+    )
+    .await;
+    call_tool(
+        &client,
+        "daruma_doc_replace",
+        json!({"document_id":doc,"content":"second"}),
+    )
+    .await;
+    let path = format!("/v1/projects/{pid}/archive");
+    let (_, dry) = json_post(app.router.clone(), token, &format!("{path}/prepare"), "{}").await;
+    assert_eq!(dry["report"]["candidates"], 4, "{dry}");
+    assert_eq!(dry["report"]["copied"], 0);
+    let (_, prepared) = json_post(
+        app.router.clone(),
+        token,
+        &format!("{path}/prepare"),
+        r#"{"dry_run":false}"#,
+    )
+    .await;
+    assert_eq!(prepared["report"]["copied"], 4, "{prepared}");
+    let (_, checked) = json_post(app.router.clone(), token, &format!("{path}/verify"), "{}").await;
+    assert_eq!(checked["report"]["verified"], 4, "{checked}");
+    sqlx::query("UPDATE documents SET content=''")
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE entity_versions SET before_json=json_remove(before_json,'$.content'),after_json=json_remove(after_json,'$.content') WHERE entity_type='document'").execute(&app.pool).await.unwrap();
+    let (status, digest) = json_get(
+        app.router.clone(),
+        token,
+        &format!("/v1/audit/heuristics/unread-documents?project_id={pid}"),
+    )
+    .await;
+    assert!(status.is_success(), "{digest}");
+    assert_eq!(digest["unread"][0]["content_state"], "archived", "{digest}");
+    let got = call_tool(&client, "daruma_doc_get", args.clone()).await;
+    assert_eq!(got["document"]["content"], "second", "{got}");
+    assert_eq!(got["read_context"]["owner_link"]["owner"], "archive");
+    assert_eq!(got["document"]["content_state"], "archived");
+    let sha = got["document"]["owner_link"]["sha256"].as_str().unwrap();
+    let (_, body) = json_get(app.router.clone(), token, &format!("{path}/{sha}")).await;
+    assert_eq!(body["content"], "second");
+    let foreign = format!("/v1/projects/{other}/archive");
+    let absent = json_get(app.router.clone(), token, &format!("{foreign}/unknown")).await;
+    assert_eq!(absent.0, 404);
+    assert_eq!(
+        json_get(app.router.clone(), token, &format!("{foreign}/{sha}")).await,
+        absent
+    );
+    let (scoped, _) = common::mint_pat(
+        &app.auth_store(),
+        [daruma_auth::Capability::DocumentRead].into(),
+        daruma_auth::ProjectFilter::Only {
+            projects: vec![other.parse().unwrap()],
+        },
+    )
+    .await;
+    assert_eq!(
+        json_get(app.router.clone(), &scoped, &format!("{path}/{sha}")).await,
+        absent
+    );
+    assert_eq!(
+        json_post(
+            app.router.clone(),
+            &scoped,
+            &format!("{path}/prepare"),
+            "{}"
+        )
+        .await
+        .0,
+        403
+    );
+    let list = call_tool(
+        &client,
+        "daruma_doc_list",
+        json!({"project_id":pid,"metadata_only":true}),
+    )
+    .await;
+    assert_eq!(list[0]["content"], "", "{list}");
+    assert_eq!(list[0]["content_state"], "archived");
+    let (_, graph) = json_get(
+        app.router.clone(),
+        token,
+        &format!("/v1/workspacegraph/context?node_id=task:{task}&view=linked"),
+    )
+    .await;
+    assert!(
+        graph["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["body"] == "second" && v["content_state"] == "archived"),
+        "{graph}"
+    );
+    let history = app
+        .state
+        .entity_versions
+        .list_for_entity("document", &doc, 10)
+        .await
+        .unwrap();
+    assert_eq!(history[0].before.as_ref().unwrap()["content"], "first");
+    assert_eq!(history[0].after.as_ref().unwrap()["content"], "second");
+    assert!(app
+        .state
+        .evidence
+        .task_has_live_document(task.parse().unwrap())
+        .await
+        .unwrap());
+    app.state
+        .commands
+        .handler()
+        .handle(
+            daruma_core::Command::CompleteTask {
+                id: task.parse().unwrap(),
+                note: None,
+            },
+            daruma_domain::Actor::user(),
+        )
+        .await
+        .unwrap();
+    let frozen = call_tool(&client, "daruma_doc_get", args).await;
+    assert_eq!(frozen["document"]["status"], "frozen", "{frozen}");
+    assert_eq!(frozen["document"]["content"], "second");
+}
+
+#[tokio::test]
+async fn external_link_is_project_bound_and_checked_against_local_bytes() {
+    use common::{json_post, mint_pat};
+    use daruma_auth::{Capability, ProjectFilter};
+    use sha2::{Digest, Sha256};
+    let app = test_app().await;
+    let addr = spawn_server(&app).await;
+    let client = ApiClient::new(format!("http://{addr}"), app.admin_token.clone());
+    let project = create_project_via_mcp(&client, "Owner").await;
+    let doc = create_doc_via_mcp(&client, &project, "human_log", "Notes").await;
+    call_tool(
+        &client,
+        "daruma_doc_append",
+        json!({"document_id":doc,"content":"notes"}),
+    )
+    .await;
+    let path = format!("/v1/projects/{project}/owner-link");
+    let caps = [Capability::ProjectWrite, Capability::DocumentWrite];
+    let (writer, _) = mint_pat(
+        &app.auth_store(),
+        caps.into(),
+        ProjectFilter::Only {
+            projects: vec![project.parse().unwrap()],
+        },
+    )
+    .await;
+    let (foreign, _) = mint_pat(
+        &app.auth_store(),
+        caps.into(),
+        ProjectFilter::Only {
+            projects: vec![daruma_shared::ProjectId::new()],
+        },
+    )
+    .await;
+    let mut request = json!({"kind":"document","id":doc,"link":{"owner":"shirabe","uri":"shirabe://study/42","version":"r2"}});
+    assert_eq!(
+        json_post(app.router.clone(), &writer, &path, &request.to_string())
+            .await
+            .0,
+        400
+    );
+    request["link"]["sha256"] = json!(format!("{:x}", Sha256::digest("notes")));
+    assert_eq!(
+        json_post(app.router.clone(), &foreign, &path, &request.to_string())
+            .await
+            .0,
+        403
+    );
+    let (status, link) = json_post(app.router.clone(), &writer, &path, &request.to_string()).await;
+    assert!(status.is_success(), "{link}");
+    let args = json!({"document_id":doc});
+    let local = call_tool(&client, "daruma_doc_get", args.clone()).await;
+    assert_eq!(local["document"]["content"], "notes");
+    assert_eq!(local["document"]["owner_link"], link);
+    sqlx::query("UPDATE documents SET content=''")
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let missing = call_tool(&client, "daruma_doc_get", args).await;
+    assert_eq!(missing["document"]["owner_link"], link);
+    assert_eq!(missing["document"]["content_state"], "unavailable");
+    assert_eq!(missing["incomplete"], true);
+}

@@ -13,6 +13,25 @@
 use daruma_shared::{DocumentId, ProjectId, TaskId, Timestamp};
 use serde::{Deserialize, Serialize};
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContentState {
+    Local,
+    Archived,
+    External,
+    #[default]
+    Unavailable,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ContentLink {
+    pub owner: String,
+    pub uri: String,
+    pub version: Option<String>,
+    pub sha256: Option<String>,
+    pub state: ContentState,
+}
+
 /// Discriminator for document kinds.
 ///
 /// Today this is a closed set of two narrative kinds (`Interview`,
@@ -94,6 +113,10 @@ impl DocumentStatus {
 /// = active, `Some(_)` = soft-deleted but still readable for audit.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Document {
+    #[serde(default)]
+    pub content_state: crate::ContentState,
+    #[serde(default)]
+    pub owner_link: Option<crate::ContentLink>,
     pub id: DocumentId,
     pub project_id: ProjectId,
     pub kind: DocumentKind,
@@ -169,6 +192,12 @@ impl NewDocument {
     /// documents.
     pub fn into_document(self, id: DocumentId, now: Timestamp) -> Document {
         Document {
+            content_state: if self.content.as_deref().unwrap_or_default().is_empty() {
+                ContentState::Unavailable
+            } else {
+                ContentState::Local
+            },
+            owner_link: None,
             id,
             project_id: self.project_id,
             kind: self.kind,
@@ -198,6 +227,8 @@ mod tests {
     fn make_doc(kind: DocumentKind) -> Document {
         let now = time::now();
         Document {
+            content_state: Default::default(),
+            owner_link: None,
             id: DocumentId::new(),
             project_id: ProjectId::new(),
             kind,

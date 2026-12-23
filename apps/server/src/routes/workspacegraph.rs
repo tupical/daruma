@@ -212,12 +212,14 @@ async fn linked_context(
                 CASE WHEN ?10 OR json_type(?2)='null' OR p.project_id IN (SELECT value FROM json_each(?2))
                     THEN p.source_ref END,'self',1
                 FROM linked r JOIN plans p ON p.id=r.id
-            UNION ALL SELECT d.id,'document',d.title,d.content,NULL,
+            UNION ALL SELECT d.id,'document',d.title,'',NULL,
                 (SELECT CAST(MAX(version_number) AS TEXT) FROM entity_versions
                  WHERE entity_type='document' AND entity_id=d.id),NULL,'attached_to',1
                 FROM linked r JOIN documents d ON d.task_id=r.id WHERE ?5
-            UNION ALL SELECT a.id,'artifact',a.title,a.description,NULL,a.version,NULL,'attached_to',1
+                AND (d.content<>'' OR json_type(?2)='null' OR d.project_id IN (SELECT value FROM json_each(?2)))
+            UNION ALL SELECT a.id,'artifact',a.title,'',NULL,a.version,NULL,'attached_to',1
                 FROM linked r JOIN artifacts a ON a.task_id=r.id WHERE ?8 AND a.status!='deprecated'
+                AND ((a.description<>'' AND a.role IS NULL) OR json_type(?2)='null' OR a.project_id IN (SELECT value FROM json_each(?2)))
             UNION ALL SELECT c.id,'comment','',c.body,NULL,NULL,NULL,'comment_on',1
                 FROM linked r JOIN comments c ON c.task_id=r.id WHERE ?9)
          SELECT * FROM items WHERE id>?6 ORDER BY id LIMIT ?7");
@@ -270,7 +272,7 @@ async fn linked_context(
         } else {
             AccessVia::LinkedContext
         };
-        let context = ReadContext {
+        let mut context = ReadContext {
             root_ref: root.clone(),
             owner_ref: owner,
             is_foreign: owner.is_foreign(auth.user_principal().map(|u| u.as_uuid())),
@@ -292,8 +294,36 @@ async fn linked_context(
                 ))
             },
         };
-        let row =
-            json!({"id":id,"kind":kind,"title":item.title,"body":item.body,"read_context":context});
+        let mut row = json!({"id":id,"kind":kind,"title":item.title,"body":item.body});
+        let content = match kind {
+            "document" => {
+                let doc =
+                    daruma_storage::DocumentRepo::get_on(&mut tx, super::parse_id(id, "document")?)
+                        .await?
+                        .ok_or_else(|| CoreError::not_found("document"))?;
+                Some((doc.content, doc.content_state, doc.owner_link))
+            }
+            "artifact" => {
+                let a = daruma_storage::ArtifactRepo::get_on(&mut tx, id).await?;
+                let body = match a.role_artifact {
+                    Some(role) if a.content_state != daruma_domain::ContentState::Unavailable => {
+                        role.payload.to_string()
+                    }
+                    _ => a.description,
+                };
+                Some((body, a.content_state, a.owner_link))
+            }
+            _ => None,
+        };
+        if let Some((body, state, link)) = content {
+            context.owner_link = context
+                .owner_link
+                .map(|target| super::content::context_link(target, link.as_ref(), state));
+            row["body"] = json!(body);
+            row["content_state"] = json!(state);
+            row["owner_link"] = json!(link);
+        }
+        row["read_context"] = json!(context);
         let more = index + 1 < count;
         let cursor = more.then(|| json!([root, id]).to_string());
         let candidate = json!({"items":[],"next_cursor":cursor,"has_more":more});

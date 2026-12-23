@@ -266,6 +266,7 @@ async fn doc_read_tracking_and_unread_heuristic() {
             "project_id": project_id,
             "kind": "interview",
             "title": "Interview",
+            "content": "Notes",
             "task_id": task_id,
         }
     })

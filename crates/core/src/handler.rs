@@ -4715,6 +4715,8 @@ impl CommandHandler {
                 let now = time::now();
                 let id = artifact_id.unwrap_or_else(daruma_shared::ArtifactId::new);
                 let record = daruma_domain::Artifact {
+                    content_state: daruma_domain::ContentState::Local,
+                    owner_link: None,
                     id,
                     uri,
                     title: title

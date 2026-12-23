@@ -2268,6 +2268,8 @@ mod tests {
         use daruma_shared::DocumentId;
         let now = time::now();
         Document {
+            content_state: Default::default(),
+            owner_link: None,
             id: DocumentId::new(),
             project_id: ProjectId::new(),
             kind: DocumentKind::Interview,

@@ -57,7 +57,7 @@ impl EntityVersionRepo {
         .await
         .map_err(|e| CoreError::storage(e.to_string()))?;
 
-        rows.into_iter().map(row_to_entity_version).collect()
+        self.read_rows(rows).await
     }
 
     pub async fn latest(&self, limit: u32) -> Result<Vec<EntityVersion>> {
@@ -72,7 +72,7 @@ impl EntityVersionRepo {
         .await
         .map_err(|e| CoreError::storage(e.to_string()))?;
 
-        rows.into_iter().map(row_to_entity_version).collect()
+        self.read_rows(rows).await
     }
 
     pub async fn get(&self, id: &str) -> Result<Option<EntityVersion>> {
@@ -82,7 +82,7 @@ impl EntityVersionRepo {
             .await
             .map_err(|e| CoreError::storage(e.to_string()))?;
 
-        row.map(row_to_entity_version).transpose()
+        Ok(self.read_rows(row.into_iter().collect()).await?.pop())
     }
 
     pub async fn get_by_number(
@@ -104,7 +104,45 @@ impl EntityVersionRepo {
         .await
         .map_err(|e| CoreError::storage(e.to_string()))?;
 
-        row.map(row_to_entity_version).transpose()
+        Ok(self.read_rows(row.into_iter().collect()).await?.pop())
+    }
+
+    async fn read_rows(&self, rows: Vec<SqliteRow>) -> Result<Vec<EntityVersion>> {
+        let mut versions = Vec::with_capacity(rows.len());
+        for row in rows {
+            let mut v = row_to_entity_version(row)?;
+            if v.entity_type == "document" {
+                let mut conn = self.pool.acquire().await.map_err(crate::content::storage)?;
+                let project: Option<String> =
+                    sqlx::query_scalar("SELECT project_id FROM documents WHERE id=?")
+                        .bind(&v.entity_id)
+                        .fetch_optional(&mut *conn)
+                        .await
+                        .map_err(crate::content::storage)?;
+                for (side, snapshot) in [("before", &mut v.before), ("after", &mut v.after)] {
+                    let Some(snapshot) = snapshot.as_mut().filter(|s| s.is_object()) else {
+                        continue;
+                    };
+                    let mut body = snapshot["content"].as_str().unwrap_or_default().to_owned();
+                    let slot = format!("{side}:{}", v.version_number);
+                    let (state, link) = crate::content::resolve(
+                        &mut conn,
+                        project.as_deref().unwrap_or_default(),
+                        &v.entity_id,
+                        &slot,
+                        &mut body,
+                        None,
+                        false,
+                    )
+                    .await?;
+                    snapshot["content"] = Value::String(body);
+                    snapshot["content_state"] = json!(state);
+                    snapshot["owner_link"] = json!(link);
+                }
+            }
+            versions.push(v);
+        }
+        Ok(versions)
     }
 
     pub async fn mark_rollback(
@@ -295,7 +333,8 @@ pub(crate) async fn insert_entity_version(
 /// same shape a stored version uses, with `metadata.source = "version_compare"`;
 /// a stored version's own `diff` only covers its adjacent `before → after` step.
 pub fn diff_snapshots(before: Option<&Value>, after: Option<&Value>) -> (Vec<String>, Value) {
-    let changed_fields = changed_fields(before, after);
+    let mut changed_fields = changed_fields(before, after);
+    changed_fields.retain(|key| !matches!(key.as_str(), "owner_link" | "content_state"));
     let diff = field_diff(before, after, "version_compare", &changed_fields);
     (changed_fields, diff)
 }

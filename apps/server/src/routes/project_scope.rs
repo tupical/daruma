@@ -36,6 +36,7 @@ async fn check(state: &AppState, auth: &AuthContext, req: Request) -> Result<Req
     match parts.as_slice() {
         // Each collection handler filters before pagination. MCP re-enters REST.
         ["mcp"] => return Ok(req),
+        ["projects", _, "archive", _] | ["projects", _, "owner-link"] => return Ok(req),
         ["workspacegraph", "context"] if read => {
             let Query(q) = Query::<workspacegraph::ContextQuery>::try_from_uri(req.uri()).map_err(|_| denied())?;
             if q.view.as_deref() != Some("linked") { return Err(denied()); }

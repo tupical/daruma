@@ -25,6 +25,7 @@ pub mod finding_dispute;
 pub mod capability_profile_repo;
 pub mod claim_repo;
 pub mod comment_repo;
+pub mod content;
 pub mod db;
 pub mod device_repo;
 pub mod document_repo;

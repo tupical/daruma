@@ -150,9 +150,9 @@ impl EvidenceRepo {
     /// Up to 20 live candidates per scope are checked for required non-empty
     /// fields and the document version. A numeric `min_version` is a minimum;
     /// `latest` with a `target` naming a versioned document demands an ack of
-    /// exactly its current `entity_versions` number, targeted at that document
+    /// exactly its current owner version, targeted at that document
     /// (spec §1.3: a stale or untargeted read does not count). `latest` for a
-    /// target with no recorded versions keeps the legacy any-version match.
+    /// non-document target keeps the legacy any-version match.
     /// Required fields are read
     /// from `payload` first; only when a key is absent there, `reason`, `actor`,
     /// `doc_version`, and `target` fall back to their top-level columns. The
@@ -166,13 +166,27 @@ impl EvidenceRepo {
         required_fields: Option<&[String]>,
         min_version: Option<&str>,
     ) -> Result<EvidenceCheck> {
+        let current;
         let version_rule = match min_version {
             None => VersionRule::Any,
             Some("latest") => match target {
-                Some(doc_ref) => match self.current_document_version(doc_ref).await? {
-                    Some(current) => VersionRule::Latest(current),
-                    None => VersionRule::Any,
-                },
+                Some(doc_ref) => {
+                    current = self.current_document_version(doc_ref).await?;
+                    match &current {
+                        Some((Some(version), external)) if !version.trim().is_empty() => {
+                            VersionRule::Latest(version, *external)
+                        }
+                        Some(_) => {
+                            return Ok(EvidenceCheck {
+                                satisfied: false,
+                                reason: Some(format!(
+                                    "document {doc_ref} has no known version for min_version=latest"
+                                )),
+                            })
+                        }
+                        None => VersionRule::Any,
+                    }
+                }
                 None => VersionRule::Any,
             },
             Some(version) => match parse_version(version) {
@@ -206,7 +220,8 @@ impl EvidenceRepo {
                 reason = check.reason;
             }
         }
-        if let (None, VersionRule::Latest(current), Some(doc_ref)) = (&reason, version_rule, target)
+        if let (None, VersionRule::Latest(current, _), Some(doc_ref)) =
+            (&reason, version_rule, target)
         {
             reason = Some(format!(
                 "requires a document_read_ack targeting `{doc_ref}` with doc_version {current} (current document version, min_version=latest)"
@@ -225,13 +240,13 @@ impl EvidenceRepo {
         kind: EvidenceKind,
         target: Option<&str>,
         required_fields: Option<&[String]>,
-        version_rule: VersionRule,
+        version_rule: VersionRule<'_>,
     ) -> Result<EvidenceCheck> {
         // `target` filter: when the requirement names a target, accept evidence
         // that names the same target OR no target at all — except for a
         // `latest` read, where only an ack of this very document proves it.
         let target_clause = match (target, version_rule) {
-            (Some(_), VersionRule::Latest(_)) => "AND target = ?",
+            (Some(_), VersionRule::Latest(..)) => "AND target = ?",
             (Some(_), _) => "AND (target = ? OR target IS NULL)",
             (None, _) => "",
         };
@@ -337,10 +352,15 @@ impl EvidenceRepo {
                         continue;
                     }
                 }
-                VersionRule::Latest(current) => {
+                VersionRule::Latest(current, external) => {
                     let version: Option<String> =
                         row.try_get("doc_version").map_err(map_row_err)?;
-                    if version.as_deref().and_then(parse_version) != Some(current) {
+                    let matches = if external {
+                        version.as_deref() == Some(current)
+                    } else {
+                        version.as_deref().and_then(parse_version) == parse_version(current)
+                    };
+                    if !matches {
                         reason.get_or_insert_with(|| {
                             format!(
                                 "evidence doc_version {} is not the current document version {current} required by min_version=latest; re-read the document and record a new document_read_ack with doc_version {current}",
@@ -362,24 +382,16 @@ impl EvidenceRepo {
         })
     }
 
-    /// Current `entity_versions` number of the document `doc_ref` names, or
-    /// `None` when `doc_ref` is not a versioned document (e.g. a file name).
-    /// Accepts both the bare UUID and the `doc_`-prefixed id.
-    async fn current_document_version(&self, doc_ref: &str) -> Result<Option<u64>> {
-        let entity_id = if doc_ref.starts_with("doc_") {
-            doc_ref.to_string()
-        } else {
-            format!("doc_{doc_ref}")
-        };
-        let current: Option<i64> = sqlx::query_scalar(
-            "SELECT MAX(version_number) FROM entity_versions \
-             WHERE entity_type = 'document' AND entity_id = ?",
-        )
-        .bind(entity_id)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(|e| CoreError::storage(e.to_string()))?;
-        Ok(current.and_then(|version| u64::try_from(version).ok()))
+    // External revisions are opaque (including Git SHAs). Only local revisions accept vN aliases.
+    async fn current_document_version(
+        &self,
+        doc_ref: &str,
+    ) -> Result<Option<(Option<String>, bool)>> {
+        let id = format!("doc_{}", doc_ref.strip_prefix("doc_").unwrap_or(doc_ref));
+        sqlx::query_as("SELECT CASE WHEN l.state='external' THEN l.version ELSE
+            (SELECT CAST(MAX(version_number) AS TEXT) FROM entity_versions WHERE entity_type='document' AND entity_id=d.id) END,
+            l.state IS 'external' FROM documents d LEFT JOIN content_links l ON l.project_id=d.project_id AND l.source_id=d.id AND l.slot='current' WHERE d.id=?")
+            .bind(id).fetch_optional(&self.pool).await.map_err(crate::content::storage)
     }
 
     /// Apply a persisted evidence event to the projection.
@@ -450,10 +462,10 @@ impl EvidenceRepo {
 
 /// How a candidate's `doc_version` is judged (resolved once per gate check).
 #[derive(Clone, Copy)]
-enum VersionRule {
+enum VersionRule<'a> {
     Any,
     AtLeast(u64),
-    Latest(u64),
+    Latest(&'a str, bool),
 }
 
 fn parse_version(version: &str) -> Option<u64> {
@@ -852,6 +864,65 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn latest_requires_a_known_current_revision_even_after_body_removal() {
+        use crate::content::ExternalLink;
+        use sha2::{Digest, Sha256};
+        let (db, repo, docs, id) = versioned_doc(0, 0).await;
+        let project = docs.get(id).await.unwrap().unwrap().project_id;
+        let target = doc_ref(id);
+        ack(&repo, Some(&target), "1").await;
+        docs.archive_page(project, "", 10, false, false)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE documents SET content=''")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        assert!(latest(&repo, &target).await.satisfied);
+        sqlx::query("DELETE FROM entity_versions WHERE entity_type='document'")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        assert!(!latest(&repo, &target).await.satisfied);
+        let make_link = |version| ExternalLink {
+            owner: "git".into(),
+            uri: "file://policy.md".into(),
+            version,
+            sha256: Some(hex::encode(Sha256::digest("v1 body"))),
+        };
+        for bad in [
+            ExternalLink {
+                sha256: None,
+                ..make_link(None)
+            },
+            ExternalLink {
+                sha256: Some("a".repeat(64)),
+                ..make_link(None)
+            },
+            ExternalLink {
+                uri: "https://name:password@example.org/test".into(),
+                ..make_link(None)
+            },
+        ] {
+            assert!(docs.set_owner(project, &id.to_string(), bad).await.is_err());
+        }
+        docs.set_owner(project, &id.to_string(), make_link(None))
+            .await
+            .unwrap();
+        let denied = latest(&repo, &target).await;
+        assert!(!denied.satisfied && denied.reason.unwrap().contains("no known version"));
+        docs.set_owner(project, &id.to_string(), make_link(Some("abc567".into())))
+            .await
+            .unwrap();
+        assert!(!latest(&repo, &target).await.satisfied);
+        ack(&repo, Some(&target), "abc567").await;
+        assert!(latest(&repo, &target).await.satisfied);
+        let doc = docs.get(id).await.unwrap().unwrap();
+        assert_eq!(doc.content_state, daruma_domain::ContentState::Unavailable);
+        assert_eq!(doc.owner_link.unwrap().owner, "git");
     }
 
     #[tokio::test]

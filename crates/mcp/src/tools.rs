@@ -745,9 +745,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         tool(
             "daruma_artifact_list",
             "List artifacts",
-            "List artifacts scoped to a project, task, or both. Returns id, uri, title, status, \
-             owner, version. Use to answer \"who owns this\" before writing. Deprecated records \
-             are hidden unless `include_superseded` or `status=deprecated`.",
+            "List project or task artifacts with owner and version. Deprecated records require `include_superseded` or `status=deprecated`.",
             schema_artifact_list(),
             Dom::WorkspaceGraph, F, X, Ann::Read,
         ),
@@ -783,9 +781,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         tool(
             "daruma_role_artifact_list",
             "List role artifacts",
-            "Role artifacts of one task, optionally filtered by role, kind and status — \
-             e.g. all `kind=patch status=proposed` the next role should consider. \
-             Returns id, role, kind, generation, status and payload.",
+            "List a task's role artifacts by role, kind and status. Includes generation and payload.",
             schema_role_artifact_list(),
             Dom::WorkspaceGraph, F, X, Ann::Read,
         ),
@@ -1167,7 +1163,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
         tool(
             "daruma_doc_list",
             "List documents",
-            "List documents for a project. `project_id` uses the resolved repo project when unambiguous; multi-repo parent folders require `project_id`, `project_scope`, or `scope_path`. Optional `kind` filter; archived docs are hidden unless `include_archived=true`.",
+            "List documents for a project. Defaults to the resolved repo project. For ambiguous scope pass `project_id`, `project_scope` or `scope_path`. Archived docs are hidden by default.",
             schema_doc_list(),
             Dom::Documents, F, X, Ann::Read,
         ),
@@ -3681,7 +3677,15 @@ async fn dispatch_tool(client: &ApiClient, name: &str, arguments: Value) -> anyh
                     urlencode(&required_string(&args, "expected_version")?)
                 ));
             }
-            let resp = client.get_json(&path).await?;
+            let mut resp = client.get_json(&path).await?;
+            if resp["document"]["content"]
+                .as_str()
+                .unwrap_or_default()
+                .is_empty()
+            {
+                resp["incomplete"] = json!(true);
+                resp["document"]["content_state"] = json!("unavailable");
+            }
             Ok(maybe_bounded(resp, &args, &id, "document content"))
         }
         "daruma_doc_append" => {
@@ -3766,6 +3770,9 @@ async fn dispatch_tool(client: &ApiClient, name: &str, arguments: Value) -> anyh
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             qs.push_str(&format!("include_archived={include_archived}"));
+            if args.get("metadata_only").and_then(Value::as_bool) == Some(true) {
+                qs.push_str("&metadata_only=true");
+            }
             client
                 .get_json(&format!("/v1/projects/{project_id}/documents?{qs}"))
                 .await
@@ -3898,6 +3905,9 @@ async fn dispatch_tool(client: &ApiClient, name: &str, arguments: Value) -> anyh
             if let Some(true) = args.get("include_superseded").and_then(|v| v.as_bool()) {
                 params.push(("include_superseded", "true".to_string()));
             }
+            if args.get("metadata_only").and_then(Value::as_bool) == Some(true) {
+                params.push(("metadata_only", "true".into()));
+            }
             let qs = params
                 .iter()
                 .map(|(k, v)| format!("{k}={v}"))
@@ -3961,6 +3971,9 @@ async fn dispatch_tool(client: &ApiClient, name: &str, arguments: Value) -> anyh
         "daruma_role_artifact_list" => {
             let task_id = resolve_task_id(&args, "task_id")?;
             let mut params = vec![format!("task_id={}", urlencode(&task_id))];
+            if args.get("metadata_only").and_then(Value::as_bool) == Some(true) {
+                params.push("metadata_only=true".into());
+            }
             for key in ["role", "kind", "status"] {
                 if let Some(v) = args.get(key).and_then(|v| v.as_str()) {
                     params.push(format!("{key}={}", urlencode(v)));
@@ -5366,6 +5379,7 @@ fn schema_artifact_list() -> Value {
     json!({
         "type": "object",
         "properties": {
+            "metadata_only":{"type":"boolean"},
             "project_id": {"type":"string","description":"Scope to a project."},
             "task_id":    {"type":"string","description":"Scope to a task."},
             "status":     {
@@ -5432,6 +5446,7 @@ fn schema_role_artifact_list() -> Value {
     json!({
         "type": "object",
         "properties": {
+            "metadata_only":{"type":"boolean"},
             "task_id": {"type":"string","description":"Task whose role artifacts to list."},
             "role":    {"type":"string","description":"Filter by role."},
             "kind":    {"type":"string","description":"Filter by kind."},
@@ -5812,6 +5827,7 @@ fn schema_doc_list() -> Value {
             "remote_url": {"type":"string"},
             "scope_path": {"type":"string", "description":"Path; nearest configured scope applies."},
             "kind":             {"type":"string","enum":["interview","human_log"]},
+            "metadata_only":{"type":"boolean"},
             "include_archived": {"type":"boolean","default":false}
         }
     })

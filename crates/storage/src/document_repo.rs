@@ -1,7 +1,10 @@
 //! Document projection repository — materialises `Document*` events
 //! into the `documents` SQLite table (PR1 §3-4).
 
-use crate::parse_ts;
+use crate::{
+    content::{resolve, storage},
+    parse_ts,
+};
 use chrono::{DateTime, Utc};
 use daruma_domain::{Document, DocumentKind, DocumentStatus};
 use daruma_events::{Event, EventEnvelope};
@@ -30,11 +33,23 @@ impl DocumentRepo {
 
     /// Fetch a document by id; `None` if not found.
     pub async fn get(&self, id: DocumentId) -> Result<Option<Document>> {
-        Self::get_on(&self.pool, id).await
+        let mut conn = self.pool.acquire().await.map_err(storage)?;
+        Self::get_on(&mut conn, id).await
     }
 
-    pub async fn get_on<'e>(
-        executor: impl sqlx::SqliteExecutor<'e>,
+    pub async fn get_on(
+        conn: &mut sqlx::SqliteConnection,
+        id: DocumentId,
+    ) -> Result<Option<Document>> {
+        let Some(mut doc) = Self::raw(conn, id).await? else {
+            return Ok(None);
+        };
+        hydrate(conn, &mut doc, false).await?;
+        Ok(Some(doc))
+    }
+
+    async fn raw(
+        executor: &mut sqlx::SqliteConnection,
         id: DocumentId,
     ) -> Result<Option<Document>> {
         let row = sqlx::query(
@@ -62,55 +77,48 @@ impl DocumentRepo {
         kind_filter: Option<DocumentKind>,
         include_archived: bool,
     ) -> Result<Vec<Document>> {
-        // Build the query in branches so SQLite gets a stable prepared
-        // statement per shape (no dynamic SQL string concatenation).
-        let rows = match (kind_filter, include_archived) {
-            (Some(kind), true) => sqlx::query(
-                "SELECT id, project_id, kind, title, content, created_at, updated_at, archived_at, \
-                     last_read_at, last_read_by, read_count, status, task_id, trigger_kind, consumer \
-                     FROM documents \
-                     WHERE project_id = ? AND kind = ? \
-                     ORDER BY created_at ASC, id ASC",
-            )
-            .bind(project_id.to_string())
-            .bind(kind.as_str())
-            .fetch_all(&self.pool)
-            .await,
-            (Some(kind), false) => sqlx::query(
-                "SELECT id, project_id, kind, title, content, created_at, updated_at, archived_at, \
-                     last_read_at, last_read_by, read_count, status, task_id, trigger_kind, consumer \
-                     FROM documents \
-                     WHERE project_id = ? AND kind = ? AND archived_at IS NULL \
-                     ORDER BY created_at ASC, id ASC",
-            )
-            .bind(project_id.to_string())
-            .bind(kind.as_str())
-            .fetch_all(&self.pool)
-            .await,
-            (None, true) => sqlx::query(
-                "SELECT id, project_id, kind, title, content, created_at, updated_at, archived_at, \
-                     last_read_at, last_read_by, read_count, status, task_id, trigger_kind, consumer \
-                     FROM documents \
-                     WHERE project_id = ? \
-                     ORDER BY created_at ASC, id ASC",
-            )
-            .bind(project_id.to_string())
-            .fetch_all(&self.pool)
-            .await,
-            (None, false) => sqlx::query(
-                "SELECT id, project_id, kind, title, content, created_at, updated_at, archived_at, \
-                     last_read_at, last_read_by, read_count, status, task_id, trigger_kind, consumer \
-                     FROM documents \
-                     WHERE project_id = ? AND archived_at IS NULL \
-                     ORDER BY created_at ASC, id ASC",
-            )
-            .bind(project_id.to_string())
-            .fetch_all(&self.pool)
-            .await,
-        }
-        .map_err(|e| CoreError::storage(e.to_string()))?;
+        self.list_project(project_id, kind_filter, include_archived, false)
+            .await
+    }
 
-        rows.iter().map(row_to_document).collect()
+    pub async fn list_project(
+        &self,
+        project_id: ProjectId,
+        kind: Option<DocumentKind>,
+        include_archived: bool,
+        metadata_only: bool,
+    ) -> Result<Vec<Document>> {
+        let rows = sqlx::query(
+            "SELECT id, project_id, kind, title,
+             CASE WHEN ? THEN substr(content,1,1) ELSE content END AS content,
+             created_at, updated_at, archived_at, last_read_at, last_read_by, read_count, status,
+             task_id, trigger_kind, consumer FROM documents
+             WHERE project_id=? AND (?3 IS NULL OR kind=?3) AND (?4 OR archived_at IS NULL)
+             ORDER BY created_at, id",
+        )
+        .bind(metadata_only)
+        .bind(project_id.to_string())
+        .bind(kind.map(|k| k.as_str()))
+        .bind(include_archived)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(storage)?;
+        self.documents(rows, metadata_only).await
+    }
+
+    async fn documents(
+        &self,
+        rows: Vec<sqlx::sqlite::SqliteRow>,
+        metadata: bool,
+    ) -> Result<Vec<Document>> {
+        let mut conn = self.pool.acquire().await.map_err(storage)?;
+        let mut docs = Vec::with_capacity(rows.len());
+        for row in rows {
+            let mut doc = row_to_document(&row)?;
+            hydrate(&mut conn, &mut doc, metadata).await?;
+            docs.push(doc)
+        }
+        Ok(docs)
     }
 
     /// Live (`draft`/`active`) documents anchored to `task_id`. Used by the
@@ -119,7 +127,7 @@ impl DocumentRepo {
     /// already settled and never revisited by the cascade.
     pub async fn list_live_by_task(&self, task_id: daruma_shared::TaskId) -> Result<Vec<Document>> {
         let rows = sqlx::query(
-            "SELECT id, project_id, kind, title, content, created_at, updated_at, archived_at, \
+            "SELECT id, project_id, kind, title, substr(content,1,1) AS content, created_at, updated_at, archived_at, \
              last_read_at, last_read_by, read_count, status, task_id, trigger_kind, consumer \
              FROM documents \
              WHERE task_id = ? AND status IN ('draft', 'active') \
@@ -129,7 +137,7 @@ impl DocumentRepo {
         .fetch_all(&self.pool)
         .await
         .map_err(|e| CoreError::storage(e.to_string()))?;
-        rows.iter().map(row_to_document).collect()
+        self.documents(rows, true).await
     }
 
     /// Sweep backstop candidates (task 019f6ad2; canon daruma invariant 5,
@@ -142,7 +150,7 @@ impl DocumentRepo {
     /// through `TaskRepo`.
     pub async fn list_sweep_candidates(&self) -> Result<Vec<Document>> {
         let rows = sqlx::query(
-            "SELECT d.id, d.project_id, d.kind, d.title, d.content, d.created_at, d.updated_at, \
+            "SELECT d.id, d.project_id, d.kind, d.title, substr(d.content,1,1) AS content, d.created_at, d.updated_at, \
              d.archived_at, d.last_read_at, d.last_read_by, d.read_count, d.status, d.task_id, \
              d.trigger_kind, d.consumer \
              FROM documents d \
@@ -154,7 +162,7 @@ impl DocumentRepo {
         .fetch_all(&self.pool)
         .await
         .map_err(|e| CoreError::storage(e.to_string()))?;
-        rows.iter().map(row_to_document).collect()
+        self.documents(rows, true).await
     }
 
     // ── mutations ────────────────────────────────────────────────────────────
@@ -333,7 +341,15 @@ impl DocumentRepo {
         append: &str,
         at: daruma_shared::Timestamp,
     ) -> Result<()> {
-        if let Some(mut doc) = get_document_tx(tx, document_id).await? {
+        if let Some(mut doc) = Self::get_on(tx, document_id).await? {
+            if doc.content.is_empty()
+                && doc
+                    .owner_link
+                    .as_ref()
+                    .is_some_and(|link| link.owner == "archive")
+            {
+                return Err(CoreError::conflict("cannot append to unavailable body"));
+            }
             let before = document_value(&doc)?;
             doc.content = if doc.content.is_empty() {
                 append.to_owned()
@@ -408,6 +424,10 @@ impl DocumentRepo {
         now: DateTime<Utc>,
         throttle: std::time::Duration,
     ) -> Result<bool> {
+        let mut tx = self.begin_tx().await?;
+        if !matches!(Self::get_on(&mut tx,id).await?,Some(doc) if !doc.content.is_empty()) {
+            return Ok(false);
+        }
         let throttle = chrono::Duration::from_std(throttle)
             .map_err(|e| CoreError::validation(e.to_string()))?;
         // Throttle only against a read by the *same* actor: a different reader
@@ -424,9 +444,10 @@ impl DocumentRepo {
         .bind(id.to_string())
         .bind(actor)
         .bind(cutoff)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
-        .map_err(|e| CoreError::storage(e.to_string()))?;
+        .map_err(storage)?;
+        tx.commit().await.map_err(storage)?;
         Ok(res.rows_affected() > 0)
     }
 
@@ -452,15 +473,33 @@ impl DocumentRepo {
         .fetch_all(&self.pool)
         .await
         .map_err(|e| CoreError::storage(e.to_string()))?;
-        rows.iter().map(row_to_document).collect()
+        self.documents(rows, false).await
     }
+}
+
+async fn hydrate(
+    conn: &mut sqlx::SqliteConnection,
+    doc: &mut Document,
+    metadata: bool,
+) -> Result<()> {
+    (doc.content_state, doc.owner_link) = resolve(
+        conn,
+        &doc.project_id.to_string(),
+        &doc.id.to_string(),
+        "current",
+        &mut doc.content,
+        None,
+        metadata,
+    )
+    .await?;
+    Ok(())
 }
 
 async fn get_document_tx(
     tx: &mut Transaction<'_, Sqlite>,
     id: DocumentId,
 ) -> Result<Option<Document>> {
-    DocumentRepo::get_on(&mut **tx, id).await
+    DocumentRepo::raw(tx, id).await
 }
 
 async fn insert_document_version(
@@ -470,6 +509,16 @@ async fn insert_document_version(
     before: Option<Value>,
     after: Option<Value>,
 ) -> Result<()> {
+    if matches!(
+        envelope.payload,
+        Event::DocumentContentReplaced { .. } | Event::DocumentContentAppended { .. }
+    ) {
+        sqlx::query("DELETE FROM content_links WHERE source_id=? AND slot='current'")
+            .bind(document_id.to_string())
+            .execute(&mut **tx)
+            .await
+            .map_err(storage)?;
+    }
     let summary = update_summary("Document", before.as_ref(), after.as_ref());
     insert_entity_version(
         tx,
@@ -484,7 +533,13 @@ async fn insert_document_version(
 }
 
 fn document_value(document: &Document) -> Result<Value> {
-    serde_json::to_value(document).map_err(|e| CoreError::serde(e.to_string()))
+    let mut value = serde_json::to_value(document).map_err(|e| CoreError::serde(e.to_string()))?;
+    // Resolution metadata belongs to reads, not to the immutable event diff.
+    if let Some(fields) = value.as_object_mut() {
+        fields.remove("content_state");
+        fields.remove("owner_link");
+    }
+    Ok(value)
 }
 
 // ── row mapping ───────────────────────────────────────────────────────────────
@@ -553,6 +608,8 @@ fn row_to_document(row: &sqlx::sqlite::SqliteRow) -> Result<Document> {
     let last_read_at = last_read_at_s.as_deref().map(parse_ts).transpose()?;
 
     Ok(Document {
+        content_state: Default::default(),
+        owner_link: None,
         id,
         project_id,
         kind,
@@ -938,7 +995,8 @@ mod tests {
     async fn mark_read_updates_tracking_and_throttles_same_actor() {
         let (_db, repo) = make_repo().await;
         let project_id = ProjectId::new();
-        let doc = seed_doc(project_id, DocumentKind::Interview, "Interview");
+        let mut doc = seed_doc(project_id, DocumentKind::Interview, "Interview");
+        doc.content = "readable".into();
         let id = doc.id;
         repo.apply_event(&EventEnvelope::new(
             Actor::user(),
@@ -987,7 +1045,8 @@ mod tests {
     async fn list_unread_since_includes_never_read_and_stale() {
         let (_db, repo) = make_repo().await;
         let project_id = ProjectId::new();
-        let fresh = seed_doc(project_id, DocumentKind::Interview, "fresh");
+        let mut fresh = seed_doc(project_id, DocumentKind::Interview, "fresh");
+        fresh.content = "readable".into();
         let stale = seed_doc(project_id, DocumentKind::HumanLog, "stale");
         let never = seed_doc(project_id, DocumentKind::Interview, "never");
         for d in [&fresh, &stale, &never] {

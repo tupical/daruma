@@ -114,6 +114,10 @@ impl RoleArtifact {
 /// `WorkUnit.artifact_refs`: `artifact://`, `file://`, `contract://`, `env://`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Artifact {
+    #[serde(default)]
+    pub content_state: crate::ContentState,
+    #[serde(default)]
+    pub owner_link: Option<crate::ContentLink>,
     pub id: ArtifactId,
     /// Canonical resource URI (e.g. `artifact://api/users`).
     pub uri: String,
@@ -227,6 +231,8 @@ pub struct NewArtifact {
 impl NewArtifact {
     pub fn into_artifact(self, now: Timestamp) -> Artifact {
         Artifact {
+            content_state: Default::default(),
+            owner_link: None,
             id: self.id.unwrap_or_default(),
             uri: self.uri,
             title: self.title,

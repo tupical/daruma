@@ -14,6 +14,7 @@
 //! `Sec-WebSocket-Protocol` subprotocol — implemented in W2.3.
 
 mod attestation;
+mod content;
 mod critique;
 pub mod downloads;
 pub mod pairing;
@@ -461,6 +462,14 @@ fn authed_routes(state: AppState, auth_layer: AuthLayer) -> Router {
         .route("/tasks/{id}/relations", get(relations::list_for_task))
         .route("/tasks/{id}/plans", get(list_task_plans))
         // ── Document routes (PR1 §8) ────────────────────────────────────────
+        .route(
+            "/projects/{project_id}/owner-link",
+            post(content::set_owner),
+        )
+        .route(
+            "/projects/{project_id}/archive/{key}",
+            post(content::maintain).get(content::read),
+        )
         .route("/documents", post(create_document))
         .route("/documents/{id}", patch(patch_document).get(get_document))
         .route("/documents/{id}/append", post(append_document))
@@ -1444,6 +1453,11 @@ async fn rollback_document_commands(
             document_id: document.id,
             title: document.title,
         });
+    }
+    if document.content_state == daruma_domain::ContentState::Unavailable
+        && document.owner_link.is_some()
+    {
+        return Err(CoreError::conflict("historical body unavailable").into());
     }
     if current.content != document.content {
         commands.push(Command::ReplaceDocumentContent {
@@ -2949,6 +2963,8 @@ fn artifact_kind(uri: &str) -> &str {
 #[derive(Deserialize)]
 struct ArtifactListQuery {
     #[serde(default)]
+    metadata_only: bool,
+    #[serde(default)]
     project_id: Option<String>,
     #[serde(default)]
     task_id: Option<String>,
@@ -2990,7 +3006,13 @@ async fn list_artifacts(
 
     let artifacts = state
         .artifacts
-        .list(project_id, task_id, status, q.include_superseded)
+        .list_content(
+            project_id,
+            task_id,
+            status,
+            q.include_superseded,
+            q.metadata_only,
+        )
         .await
         .map_err(ApiError::from)?;
 
@@ -3017,6 +3039,8 @@ async fn list_artifacts(
             json!({
                 "id": a.id,
                 "uri": a.uri,
+                "owner_link": a.owner_link,
+                "content_state": a.content_state,
                 "kind": kind,
                 "title": a.title,
                 "description": a.description,
@@ -3041,6 +3065,8 @@ async fn list_artifacts(
 /// `GET /v1/artifacts`.
 #[derive(Deserialize)]
 struct RoleArtifactListQuery {
+    #[serde(default)]
+    metadata_only: bool,
     task_id: String,
     #[serde(default)]
     role: Option<String>,
@@ -3070,11 +3096,12 @@ async fn list_role_artifacts(
     };
     let artifacts = state
         .artifacts
-        .list_role_artifacts(
+        .list_roles(
             task_id,
             q.role.as_deref().filter(|s| !s.is_empty()),
             q.kind.as_deref().filter(|s| !s.is_empty()),
             status,
+            q.metadata_only,
         )
         .await
         .map_err(ApiError::from)?;
@@ -3085,6 +3112,8 @@ async fn list_role_artifacts(
             Some(json!({
                 "id": a.id,
                 "uri": a.uri,
+                "owner_link": a.owner_link,
+                "content_state": a.content_state,
                 "title": a.title,
                 "task_id": a.task_id,
                 "project_id": a.project_id,
@@ -3295,10 +3324,13 @@ async fn register_artifact(
         )
         .await
         .map_err(ApiError::from)?;
-    let artifact = envs.iter().find_map(|e| match &e.payload {
-        Event::ArtifactRegistered { artifact } => Some(artifact.clone()),
+    let artifact = match envs.iter().find_map(|e| match &e.payload {
+        Event::ArtifactRegistered { artifact } => Some(artifact.id),
         _ => None,
-    });
+    }) {
+        Some(id) => state.artifacts.get(id).await?,
+        None => None,
+    };
     let last = envs.last();
     Ok(Json(MutationResponse {
         success: true,
@@ -4042,6 +4074,8 @@ async fn audit_unread_documents(
         .map(|d| {
             json!({
                 "document_id": d.id,
+                "content_state": d.content_state,
+                "owner_link": d.owner_link,
                 "title": d.title,
                 "kind": d.kind.as_str(),
                 "last_read_at": d.last_read_at.map(|t| t.to_rfc3339()),
@@ -9230,7 +9264,7 @@ async fn get_document(
         .map_err(ApiError::from_missing_cap)?;
     let id = parse_id(&id_str, "document id")?;
     let mut tx = state.plans.begin_read().await?;
-    let doc = daruma_storage::DocumentRepo::get_on(&mut *tx, id)
+    let doc = daruma_storage::DocumentRepo::get_on(&mut tx, id)
         .await?
         .ok_or_else(|| match (&auth.scope.projects, root.root_task_id) {
             (ProjectFilter::All, None) => {
@@ -9238,6 +9272,10 @@ async fn get_document(
             }
             _ => project_access_denied(),
         })?;
+    // The root grant covers local text. Archive reads also require the source project.
+    if doc.content_state != daruma_domain::ContentState::Local {
+        require_project_scope(&auth, Some(doc.project_id))?;
+    }
     let context = if let Some(task) = root.root_task_id {
         auth.require(Capability::TaskRead)
             .map_err(ApiError::from_missing_cap)?;
@@ -9266,13 +9304,17 @@ async fn get_document(
             owner_ref: OwnerRef::Workspace,
             is_foreign: None,
             access_via: AccessVia::DocumentTask,
-            owner_link: Some(local_owner_link(
-                "document",
-                &id,
-                "attached_to",
-                LinkDirection::Outgoing,
-                version,
-                root.expected_version.as_deref(),
+            owner_link: Some(content::context_link(
+                local_owner_link(
+                    "document",
+                    &id,
+                    "attached_to",
+                    LinkDirection::Outgoing,
+                    version,
+                    root.expected_version.as_deref(),
+                ),
+                doc.owner_link.as_ref(),
+                doc.content_state,
             )),
         })
     } else {
@@ -9285,14 +9327,15 @@ async fn get_document(
     // throttled per (document, actor) to ≤ once/hour so repeated fetches don't
     // churn the row. Best-effort — a tracking write must never fail the read.
     let reader = read_actor_label(&actor_from(&auth, None));
-    if let Err(e) = state
-        .documents
-        .mark_read(id, &reader, daruma_shared::time::now(), READ_THROTTLE)
-        .await
-    {
-        tracing::warn!(error = %e, document_id = %id, "doc read-tracking update failed");
+    if !doc.content.is_empty() {
+        if let Err(e) = state
+            .documents
+            .mark_read(id, &reader, daruma_shared::time::now(), READ_THROTTLE)
+            .await
+        {
+            tracing::warn!(error = %e, document_id = %id, "doc read-tracking update failed");
+        }
     }
-
     let mut response = json!({ "document": doc });
     if let Some(context) = context {
         response["read_context"] = json!(context);
@@ -9498,6 +9541,8 @@ async fn archive_document(
 #[derive(Deserialize)]
 struct ListDocumentsQuery {
     #[serde(default)]
+    metadata_only: bool,
+    #[serde(default)]
     kind: Option<DocumentKind>,
     /// Defaults to `false` — soft-archived documents are hidden unless the
     /// client opts in.
@@ -9517,7 +9562,7 @@ async fn list_project_documents(
     let project_id = parse_id(project_id_str, "project id")?;
     let docs = state
         .documents
-        .list_by_project(project_id, q.kind, q.include_archived)
+        .list_project(project_id, q.kind, q.include_archived, q.metadata_only)
         .await
         .map_err(ApiError::from)?;
     Ok(Json(docs))

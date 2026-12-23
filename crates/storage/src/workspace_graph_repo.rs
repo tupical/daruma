@@ -1852,6 +1852,8 @@ mod tests {
             7,
             Event::DocumentCreated {
                 document: Document {
+                    content_state: Default::default(),
+                    owner_link: None,
                     id: document_id,
                     project_id,
                     kind: DocumentKind::HumanLog,
@@ -2344,6 +2346,8 @@ mod tests {
             6,
             Event::DocumentCreated {
                 document: Document {
+                    content_state: Default::default(),
+                    owner_link: None,
                     id: document_id,
                     project_id: project_a,
                     kind: DocumentKind::HumanLog,
