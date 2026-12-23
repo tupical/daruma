@@ -39,6 +39,30 @@ Server SQLite and bootstrap tokens live under **`~/.agents/daruma/data/`**
 For IDE chat traceability (`daruma_session_start` + `metadata`), see
 [agent-session-metadata.md](agent-session-metadata.md).
 
+## Optional plan critique service
+
+`POST /v1/plans/{id}/critique` evaluates locally by default. To use the
+standalone MeiSei `critique-server`, set both variables **on the Daruma server**.
+
+| Variable | Value |
+|----------|-------|
+| `MEISEI_CRITIQUE_URL` | Trusted service base URL, typically `http://127.0.0.1:8095`. |
+| `MEISEI_CRITIQUE_PLATFORM_SECRET` | Shared signing key matching the service's `CRITIQUE_PLATFORM_SECRET`. Keep it out of client configuration. |
+
+Daruma checks access, project policy and revision before calling
+`critique_evaluate` at `/v1/mcp`. The `critique.v1` snapshot contains plan and
+project IDs, revision, success criteria, task titles, statuses and dependency
+IDs, cancelled IDs in the project, policy and caller-supplied code observations.
+Only configure a service trusted to read this data. The Bearer token is scoped
+to the workspace, project and tool and lasts at most 60 seconds.
+
+Preflight and receipt replay stay local. Missing configuration, an unsupported
+snapshot (including more than 500 tasks), an invalid reply or a request failure
+(five-second timeout) use the local evaluator. Daruma rechecks the snapshot
+before writing, accounts for subplans and task acceptance evidence locally,
+and preserves findings beyond the three visible ones. Permissions, limits,
+receipts, persistence and independent dispute review remain with Daruma.
+
 ## Tool profiles
 
 The advertised tool surface is profile-gated: `default` (compact,
