@@ -102,6 +102,35 @@ async fn plan_next_task_accepts_plan_id_alias_and_optional_run_id() {
 }
 
 #[tokio::test]
+async fn contextual_reads_forward_the_pinned_version_as_one_parameter() {
+    let tools = tool_definitions();
+    for (name, args) in [
+        (
+            "daruma_doc_get",
+            json!({"document_id":"doc_1","root_task_id":"tsk_1"}),
+        ),
+        (
+            "daruma_workspacegraph_context",
+            json!({"node_id":"task:tsk_1","view":"linked"}),
+        ),
+    ] {
+        let tool = tools.iter().find(|t| t.name == name).unwrap();
+        let props = &tool.input_schema["properties"];
+        assert_eq!(props["expected_version"]["type"], "string");
+        if name == "daruma_workspacegraph_context" {
+            assert_eq!(props["budget"]["minimum"], 1024);
+        }
+        let path = path_of(name, args.clone()).await;
+        let mut pinned = args;
+        pinned["expected_version"] = json!("v1&x=2");
+        assert_eq!(
+            path_of(name, pinned).await,
+            format!("{path}&expected_version=v1%26x%3D2")
+        );
+    }
+}
+
+#[tokio::test]
 async fn null_context_root_uses_the_ordinary_read_route() {
     for (tool, mut args) in [
         ("daruma_get", json!({"id":"tsk_1"})),

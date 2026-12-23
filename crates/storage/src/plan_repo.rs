@@ -16,13 +16,15 @@ pub const READ_CONTEXT_NODES: &str = "WITH RECURSIVE
     roots(id,project_id) AS (
         SELECT id,project_id FROM tasks WHERE id=?1
         UNION ALL SELECT id,project_id FROM plans WHERE id=?1 AND ?3),
-    edges(a,b) AS (
-        SELECT pt.task_id,pt.plan_id FROM plan_tasks pt JOIN tasks t ON t.id=pt.task_id
+    scoped_roots(id) AS (
+        SELECT id FROM roots WHERE json_type(?2)='null' OR project_id IN (SELECT value FROM json_each(?2))),
+    edges(a,b,relation) AS (
+        SELECT pt.plan_id,pt.task_id,'plan_task' FROM plan_tasks pt JOIN tasks t ON t.id=pt.task_id
         JOIN plans p ON p.id=pt.plan_id WHERE ?3
-        UNION ALL SELECT rel.from_task,rel.to_task FROM task_relations rel
+        UNION ALL SELECT rel.from_task,rel.to_task,rel.kind FROM task_relations rel
         JOIN tasks a ON a.id=rel.from_task JOIN tasks b ON b.id=rel.to_task WHERE ?4 AND rel.kind IN ('blocks','relates_to','duplicates')),
     reachable(id) AS (
-        SELECT id FROM roots WHERE json_type(?2)='null' OR project_id IN (SELECT value FROM json_each(?2))
+        SELECT id FROM scoped_roots
         UNION SELECT b FROM edges JOIN reachable ON a=id
         UNION SELECT a FROM edges JOIN reachable ON b=id)";
 

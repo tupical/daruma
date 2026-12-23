@@ -175,11 +175,17 @@ async fn compact_context_keeps_provenance_and_paginates_whole_rows() {
     let app = test_app().await;
     let token = &app.admin_token;
     let project = create_project(&app, token, "Two owners").await;
-    let (personal, principal) = common::mint_pat(&app.auth_store(), [daruma_auth::Capability::TaskRead].into(), daruma_auth::ProjectFilter::All).await;
+    let (personal, principal) = common::mint_pat(
+        &app.auth_store(),
+        [daruma_auth::Capability::TaskRead].into(),
+        daruma_auth::ProjectFilter::All,
+    )
+    .await;
     let other = daruma_shared::AgentId::new();
+    // Keep the exact one-row byte budget above the 1024-byte minimum.
     for owner in [principal, other] {
         let (status, _) = json_post(app.router.clone(), token, "/v1/plans",
-            &serde_json::json!({"plan":{"project_id":project,"title":"Plan","owner":{"kind":"user","id":owner}}}).to_string()).await;
+            &serde_json::json!({"plan":{"project_id":project,"title":"Plan".repeat(120),"owner":{"kind":"user","id":owner}}}).to_string()).await;
         assert_eq!(status, StatusCode::CREATED);
     }
     sync_graph(&app).await;
@@ -222,7 +228,7 @@ async fn compact_context_keeps_provenance_and_paginates_whole_rows() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(limited, first);
-    let (status, _) = json_get(app.router.clone(), token, &format!("{base}&budget=512")).await;
+    let (status, _) = json_get(app.router.clone(), token, &format!("{base}&budget=1023")).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 

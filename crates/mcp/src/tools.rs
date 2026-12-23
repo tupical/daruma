@@ -1117,6 +1117,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
             {
                 let mut schema = schema_bounded_read("document_id", "Document identifier");
                 schema["properties"]["root_task_id"] = json!({"type":"string"});
+                schema["properties"]["expected_version"] = schema_expected_version();
                 schema
             },
             Dom::Documents, F, X, Ann::Read,
@@ -2895,7 +2896,7 @@ async fn dispatch_tool(client: &ApiClient, name: &str, arguments: Value) -> anyh
             if let Some(limit) = args.get("limit").and_then(|v| v.as_u64()) {
                 params.push(("limit", limit.to_string()));
             }
-            for key in ["view", "cursor"] {
+            for key in ["view", "cursor", "expected_version"] {
                 if let Some(value) = args.get(key).filter(|v| !v.is_null()) {
                     params.push((
                         key,
@@ -3668,7 +3669,17 @@ async fn dispatch_tool(client: &ApiClient, name: &str, arguments: Value) -> anyh
             let id = resolve_doc_id(&args, "document_id")?;
             let mut path = format!("/v1/documents/{id}");
             if args.get("root_task_id").is_some_and(|v| !v.is_null()) {
-                path.push_str(&format!("?root_task_id={}", urlencode(&resolve_exact_id(&args, IdKind::Task, "root_task_id")?)));
+                path.push_str(&format!(
+                    "?root_task_id={}",
+                    urlencode(&resolve_exact_id(&args, IdKind::Task, "root_task_id")?)
+                ));
+            }
+            if args.get("expected_version").is_some_and(|v| !v.is_null()) {
+                let sep = if path.contains('?') { '&' } else { '?' };
+                path.push_str(&format!(
+                    "{sep}expected_version={}",
+                    urlencode(&required_string(&args, "expected_version")?)
+                ));
             }
             let resp = client.get_json(&path).await?;
             Ok(maybe_bounded(resp, &args, &id, "document content"))
@@ -4980,6 +4991,10 @@ fn schema_can_start() -> Value {
     })
 }
 
+fn schema_expected_version() -> Value {
+    json!({"type":"string","description":"Pinned version the caller expects; resolution becomes stale when the current version differs"})
+}
+
 fn schema_workspacegraph_context() -> Value {
     json!({
         "type":"object",
@@ -4987,7 +5002,8 @@ fn schema_workspacegraph_context() -> Value {
             "node_id": {"type":"string","description":"Graph node id (e.g. `task:<uuid>`, `plan:<uuid>`)"},
             "view": {"type":"string","enum":["detail","summary","linked"]},
             "cursor": {"type":"string"},
-            "budget": {"type":"integer","minimum":512,"maximum":65536,"default":8192},
+            "expected_version": schema_expected_version(),
+            "budget": {"type":"integer","minimum":1024,"maximum":65536,"default":8192},
             "limit": {"type":"integer","minimum":1,"maximum":100,"default":20}
         },
         "required":["node_id"]
@@ -6507,6 +6523,7 @@ const PROTECTED_SUMMARY_FIELDS: &[&str] = &[
     "plan_id",
     "parent_plan_id",
     "owner_ref",
+    "owner_link",
     "is_foreign",
     "access_via",
     "provenance",
@@ -7453,6 +7470,7 @@ mod tests {
             "plan_id": "pln_9",
             "project_id": "prj_7",
             "owner_ref": "user_7",
+            "owner_link": {"kind":"task","id":"tsk_1"},
             "is_foreign": false,
             "access_via": {"root":"tsk_1","relation":"PlanContains"},
             "source_event_seq": 92,
@@ -7473,6 +7491,7 @@ mod tests {
         assert_eq!(row["priority"], "p0");
         assert_eq!(row["title"], "Ship it");
         assert_eq!(row["owner_ref"], "user_7");
+        assert_eq!(row["owner_link"], json!({"kind":"task","id":"tsk_1"}));
         assert_eq!(row["is_foreign"], false);
         assert_eq!(
             row["access_via"],

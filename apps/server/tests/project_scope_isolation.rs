@@ -869,7 +869,7 @@ async fn anchored_readers_expose_only_content_attached_to_the_readable_task() {
     assert_eq!(doc["document"]["content"], text);
     assert_eq!(doc["read_context"]["root_ref"]["task"], root);
     let mut link = json!({"owner":"daruma","kind":"document","id":format!("doc_{doc_id}"),
-        "version":"1","relation":"self","direction":"outgoing","resolution":"current"});
+        "version":"1","relation":"attached_to","direction":"outgoing","resolution":"current"});
     assert_eq!(doc["read_context"]["owner_link"], link);
     for other in [path.clone(), format!("{path}?root_task_id={hidden}")] {
         assert_eq!(
@@ -918,27 +918,30 @@ async fn anchored_readers_expose_only_content_attached_to_the_readable_task() {
     .await;
     assert_eq!(s, StatusCode::OK, "{result}");
     link["version"] = json!("2");
-    let (s, page) = json_get(h.router.clone(), &token, &graph).await;
-    assert_eq!(s, StatusCode::OK, "{page}");
-    assert_eq!(
-        linked_item(&page, "document")["read_context"]["owner_link"],
-        link
-    );
     let detail = format!("{path}?root_task_id={root}");
-    let (s, doc) = json_get(h.router.clone(), &token, &detail).await;
-    assert_eq!(s, StatusCode::OK, "{doc}");
-    assert_eq!(doc["read_context"]["owner_link"], link);
+    for (suffix, resolution) in [
+        ("", "current"),
+        ("&expected_version=2", "current"),
+        ("&expected_version=1", "stale"),
+    ] {
+        link["resolution"] = json!(resolution);
+        assert_document_link(&h, &token, &graph, &detail, suffix, &link).await;
+    }
 
     let no_docs = token_for(&h, &a).await;
     let (s, page) = json_get(h.router.clone(), &no_docs, &graph).await;
     assert_eq!(s, StatusCode::OK, "{page}");
     assert!(!page.to_string().contains(doc_id));
     assert!(!page.to_string().contains("Interview"));
-    assert!(page["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(|row| row["kind"] != "document" && row["read_context"].get("owner_link").is_none()));
+    for row in page["items"].as_array().unwrap() {
+        assert_ne!(row["kind"], "document");
+        if row["kind"] == "task" {
+            assert_eq!(row["read_context"]["owner_link"]["kind"], "task");
+            assert_eq!(row["read_context"]["owner_link"]["id"], row["id"]);
+        } else {
+            assert!(row["read_context"].get("owner_link").is_none());
+        }
+    }
     let (s, body) = json_get(h.router.clone(), &no_docs, &detail).await;
     assert_eq!(s, StatusCode::FORBIDDEN);
     assert!(!body.to_string().contains(doc_id));
@@ -949,6 +952,39 @@ async fn anchored_readers_expose_only_content_attached_to_the_readable_task() {
     )
     .await;
     assert_eq!(s, StatusCode::FORBIDDEN);
+
+    // Simulate a legacy document with no recorded revisions.
+    let deleted =
+        sqlx::query("DELETE FROM entity_versions WHERE entity_type='document' AND entity_id=?")
+            .bind(format!("doc_{doc_id}"))
+            .execute(&h.pool)
+            .await
+            .unwrap();
+    assert_eq!(deleted.rows_affected(), 2);
+    link["version"] = Value::Null;
+    link["resolution"] = json!("unverified");
+    for suffix in ["", "&expected_version=2"] {
+        assert_document_link(&h, &token, &graph, &detail, suffix, &link).await;
+    }
+}
+
+async fn assert_document_link(
+    h: &TestApp,
+    token: &str,
+    graph: &str,
+    detail: &str,
+    suffix: &str,
+    link: &Value,
+) {
+    let (s, page) = json_get(h.router.clone(), token, &format!("{graph}{suffix}")).await;
+    assert_eq!(s, StatusCode::OK, "{page}");
+    assert_eq!(
+        &linked_item(&page, "document")["read_context"]["owner_link"],
+        link
+    );
+    let (s, doc) = json_get(h.router.clone(), token, &format!("{detail}{suffix}")).await;
+    assert_eq!(s, StatusCode::OK, "{doc}");
+    assert_eq!(&doc["read_context"]["owner_link"], link);
 }
 
 fn linked_item<'a>(page: &'a Value, kind: &str) -> &'a Value {
@@ -958,6 +994,167 @@ fn linked_item<'a>(page: &'a Value, kind: &str) -> &'a Value {
         .iter()
         .find(|row| row["kind"] == kind)
         .unwrap_or_else(|| panic!("no {kind} in {page}"))
+}
+
+#[tokio::test]
+async fn linked_first_edges_are_stable_across_cycles_and_budget_pages() {
+    let h = test_app().await;
+    let project = create_project(&h, "Graph").await;
+    let root = create_task(&h, &project, "Root").await;
+    let before = create_task(&h, &project, "Before").await;
+    let after = create_task(&h, &project, "After").await;
+    let leaf = create_task(&h, &project, "Leaf").await;
+    let tie = create_task(&h, &project, "Tie").await;
+    let token = &h.admin_token;
+    for (from, to, kind) in [
+        (&before, &root, "blocks"),
+        (&root, &after, "blocks"),
+        (&after, &leaf, "duplicates"),
+        (&root, &leaf, "relates_to"),
+        (&root, &tie, "blocks"),
+        (&before, &tie, "duplicates"),
+    ] {
+        let (s, result) = json_post(
+            h.router.clone(),
+            token,
+            "/v1/commands",
+            &json!({"command":{"type":"link_tasks","from":from,"to":to,"kind":kind}}).to_string(),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{result}");
+    }
+    let (s, result) = json_post(
+        h.router.clone(),
+        token,
+        "/v1/commands",
+        &json!({"command":{"type":"add_comment","comment":{"task_id":leaf,"body":"Note"}}})
+            .to_string(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{result}");
+    let comment = created_id(&result, "comment_added", "comment");
+
+    let base =
+        format!("/v1/workspacegraph/context?node_id=task:{root}&view=linked&expected_version=1");
+    let (s, error) = json_get(h.router.clone(), token, &format!("{base}&budget=1023")).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(
+        error
+            .to_string()
+            .contains("budget must be 1024..65536 bytes"),
+        "{error}"
+    );
+
+    let (s, full) = json_get(h.router.clone(), token, &base).await;
+    assert_eq!(s, StatusCode::OK, "{full}");
+    let rows = full["items"].as_array().unwrap();
+    assert_eq!(rows.len(), 6);
+    for (id, kind, relation, direction) in [
+        (format!("tsk_{root}"), "task", "self", "outgoing"),
+        (format!("tsk_{before}"), "task", "blocks", "incoming"),
+        (format!("tsk_{after}"), "task", "blocks", "outgoing"),
+        (format!("tsk_{leaf}"), "task", "blocks", "outgoing"),
+        (format!("tsk_{tie}"), "task", "blocks", "incoming"),
+        (
+            format!("cmt_{comment}"),
+            "comment",
+            "comment_on",
+            "outgoing",
+        ),
+    ] {
+        let row = rows.iter().find(|row| row["id"] == id).unwrap();
+        assert_eq!(
+            row["read_context"]["owner_link"],
+            json!({
+                "owner":"daruma","kind":kind,"id":id,"version":null,
+                "relation":relation,"direction":direction,"resolution":"unverified"
+            })
+        );
+    }
+    let first = format!("{base}&budget=1024");
+    let mut url = first.clone();
+    let mut seen = Vec::new();
+    loop {
+        let (s, page) = json_get(h.router.clone(), token, &url).await;
+        assert_eq!(s, StatusCode::OK, "{page}");
+        assert!(page.to_string().len() <= 1024);
+        let items = page["items"].as_array().unwrap();
+        assert!(!items.is_empty());
+        seen.extend_from_slice(items);
+        assert!(seen.len() <= rows.len());
+        if page["has_more"] == false {
+            assert!(page["next_cursor"].is_null());
+            break;
+        }
+        let mut cursor = reqwest::Url::parse("http://localhost/").unwrap();
+        cursor
+            .query_pairs_mut()
+            .append_pair("cursor", page["next_cursor"].as_str().unwrap());
+        url = format!("{first}&{}", cursor.query().unwrap());
+    }
+    assert_eq!(&seen, rows);
+}
+
+#[tokio::test]
+async fn plan_root_hides_foreign_source_across_shared_task() {
+    let h = test_app().await;
+    let a = create_project(&h, "A").await;
+    let b = create_project(&h, "B").await;
+    let c = create_project(&h, "C").await;
+    let p = create_plan(&h, &a, "P").await;
+    let t = create_task(&h, &b, "T").await;
+    let q = create_plan(&h, &c, "Q").await;
+    for plan in [&p, &q] {
+        let (s, body) = json_post(
+            h.router.clone(),
+            &h.admin_token,
+            &format!("/v1/plans/{plan}/tasks"),
+            &json!({"task_id":t}).to_string(),
+        )
+        .await;
+        assert!(s.is_success(), "{body}");
+    }
+    let graph = format!("/v1/workspacegraph/context?node_id=plan:{p}&view=linked");
+    let task_graph = format!("/v1/workspacegraph/context?node_id=task:{t}&view=linked");
+    let reader = token_for(&h, &a).await;
+    let task_reader = token_for(&h, &b).await;
+    for source in ["note:private", "self://private"] {
+        sqlx::query("UPDATE plans SET source_ref=? WHERE id=?")
+            .bind(source)
+            .bind(format!("pln_{q}"))
+            .execute(&h.pool)
+            .await
+            .unwrap();
+        let (s, page) = json_get(h.router.clone(), &reader, &graph).await;
+        assert_eq!(s, StatusCode::OK, "{page}");
+        assert!(!page.to_string().contains(source));
+        let rows = page["items"].as_array().unwrap();
+        let foreign = rows.iter().find(|r| r["id"] == format!("pln_{q}")).unwrap();
+        assert!(foreign["read_context"].get("owner_link").is_none());
+        let root = rows.iter().find(|r| r["id"] == format!("pln_{p}")).unwrap();
+        assert_eq!(root["read_context"]["owner_link"]["relation"], "self");
+        let task = &linked_item(&page, "task")["read_context"]["owner_link"];
+        assert_eq!(task["relation"], "plan_task");
+        assert_eq!(task["direction"], "outgoing");
+
+        for (token, path) in [(&h.admin_token, &graph), (&task_reader, &task_graph)] {
+            let (s, page) = json_get(h.router.clone(), token, path).await;
+            assert_eq!(s, StatusCode::OK, "{page}");
+            let foreign = page["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["id"] == format!("pln_{q}"))
+                .unwrap();
+            assert_eq!(
+                foreign["read_context"]["owner_link"],
+                json!({
+                    "owner":"daruma","kind":"source","id":source,"version":null,
+                    "relation":"derived_from","direction":"outgoing","resolution":"unverified"
+                })
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -989,6 +1186,17 @@ async fn linked_plan_source_requires_a_readable_plan() {
             "relation":"derived_from","direction":"outgoing","resolution":"unverified"})
     );
     assert!(!page.to_string().contains("private source metadata"));
+    let (s, detail) = json_get(
+        h.router.clone(),
+        &reader,
+        &format!("/v1/plans/{plan}?root_task_id={task}"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{detail}");
+    assert_eq!(
+        detail["read_context"]["owner_link"],
+        linked_item(&page, "plan")["read_context"]["owner_link"]
+    );
 
     let (tasks_only, _) = mint_pat(
         &h.auth_store(),
@@ -1013,7 +1221,7 @@ async fn linked_plan_source_requires_a_readable_plan() {
 }
 
 #[tokio::test]
-async fn linked_artifact_reports_only_the_committed_version() {
+async fn linked_artifact_tags_are_unverified_and_deprecated_items_are_omitted() {
     let h = test_app().await;
     let project = create_project(&h, "Release").await;
     let task = create_task(&h, &project, "Build").await;
@@ -1032,7 +1240,7 @@ async fn linked_artifact_reports_only_the_committed_version() {
     let (s, page) = json_get(h.router.clone(), &reader, &graph).await;
     assert_eq!(s, StatusCode::OK, "{page}");
     let mut link = json!({"owner":"daruma","kind":"artifact","id":format!("art_{id}"),
-        "version":null,"relation":"self","direction":"outgoing","resolution":"unverified"});
+        "version":null,"relation":"attached_to","direction":"outgoing","resolution":"unverified"});
     assert_eq!(
         linked_item(&page, "artifact")["read_context"]["owner_link"],
         link
@@ -1054,22 +1262,39 @@ async fn linked_artifact_reports_only_the_committed_version() {
     else {
         panic!("artifact lease was not reserved")
     };
+    for (tag, suffix) in [
+        (Some("v1.2"), ""),
+        (Some("v1.2"), "&expected_version=v1.2"),
+        (Some("v1.2"), "&expected_version=v1.1"),
+        (None, "&expected_version=v1.2"),
+    ] {
+        let (s, result) = json_post(
+            h.router.clone(),
+            &h.admin_token,
+            &format!("/v1/artifacts/{id}/commit-write"),
+            &json!({"fencing_token":leases[0].fencing_token,"version":tag}).to_string(),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{result}");
+        let (s, page) = json_get(h.router.clone(), &reader, &format!("{graph}{suffix}")).await;
+        assert_eq!(s, StatusCode::OK, "{page}");
+        link["version"] = json!(tag);
+        assert_eq!(
+            linked_item(&page, "artifact")["read_context"]["owner_link"],
+            link
+        );
+    }
     let (s, result) = json_post(
         h.router.clone(),
         &h.admin_token,
-        &format!("/v1/artifacts/{id}/commit-write"),
-        &json!({"fencing_token":leases[0].fencing_token,"version":"v1.2"}).to_string(),
+        &format!("/v1/artifacts/{id}/deprecate"),
+        r#"{"reason":"retired"}"#,
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{result}");
     let (s, page) = json_get(h.router.clone(), &reader, &graph).await;
     assert_eq!(s, StatusCode::OK, "{page}");
-    link["version"] = json!("v1.2");
-    link["resolution"] = json!("current");
-    assert_eq!(
-        linked_item(&page, "artifact")["read_context"]["owner_link"],
-        link
-    );
+    assert!(!page.to_string().contains(id), "{page}");
 }
 
 async fn dispatch(client: &ApiClient, name: &str, arguments: Value) -> Value {

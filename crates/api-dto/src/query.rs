@@ -691,7 +691,8 @@ pub struct ReadContext {
     pub owner_link: Option<OwnerLink>,
 }
 
-/// Direction of an owner link relative to the read root.
+/// Direction of the first edge from the read root toward the item.
+/// Outgoing leaves the root, incoming points back to it.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum LinkDirection {
@@ -710,6 +711,7 @@ pub enum LinkResolution {
 }
 
 /// A reference to a target in its owner's namespace. It grants no access.
+/// Relation and direction describe the link as seen from the read root.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(remote = "Self", deny_unknown_fields)]
 pub struct OwnerLink {

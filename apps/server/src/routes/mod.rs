@@ -6538,7 +6538,7 @@ async fn get_plan(
             owner_ref,
             is_foreign: owner_ref.is_foreign(auth.user_principal().map(|id| id.as_uuid())),
             access_via: AccessVia::LinkedContext,
-            owner_link: None,
+            owner_link: plan.source_ref.as_deref().map(plan_source_link),
         };
         return Ok(Json(json!({"plan": plan,"read_context":context})));
     }
@@ -9167,6 +9167,7 @@ async fn create_document(
 
 #[derive(Deserialize)]
 struct ContextRootQuery {
+    expected_version: Option<String>,
     #[serde(default, deserialize_with = "optional_root_task")]
     root_task_id: Option<TaskId>,
 }
@@ -9176,19 +9177,43 @@ fn optional_root_task<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<T
     raw.parse().map(Some).map_err(serde::de::Error::custom)
 }
 
-fn local_owner_link(kind: &str, id: &str, version: Option<String>) -> OwnerLink {
+fn plan_source_link(source_ref: &str) -> OwnerLink {
+    let external = source_ref.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+    });
+    OwnerLink {
+        owner: if external { "external" } else { "daruma" }.into(),
+        kind: "source".into(),
+        id: source_ref.into(),
+        version: None,
+        relation: "derived_from".into(),
+        direction: LinkDirection::Outgoing,
+        resolution: LinkResolution::Unverified,
+    }
+}
+
+fn local_owner_link(
+    kind: &str,
+    id: &str,
+    relation: &str,
+    direction: LinkDirection,
+    version: Option<String>,
+    expected_version: Option<&str>,
+) -> OwnerLink {
     let version = version.filter(|v| !v.trim().is_empty());
+    // Only document revisions are owner-confirmed. Artifact tags come from the writer.
+    let resolution = match (kind, version.as_deref(), expected_version) {
+        ("document", Some(current), Some(pin)) if current != pin => LinkResolution::Stale,
+        ("document", Some(_), _) => LinkResolution::Current,
+        _ => LinkResolution::Unverified,
+    };
     OwnerLink {
         owner: "daruma".into(),
         kind: kind.into(),
         id: id.into(),
-        relation: "self".into(),
-        direction: LinkDirection::Outgoing,
-        resolution: if version.is_some() {
-            LinkResolution::Current
-        } else {
-            LinkResolution::Unverified
-        },
+        relation: relation.into(),
+        direction,
+        resolution,
         version,
     }
 }
@@ -9241,7 +9266,14 @@ async fn get_document(
             owner_ref: OwnerRef::Workspace,
             is_foreign: None,
             access_via: AccessVia::DocumentTask,
-            owner_link: Some(local_owner_link("document", &id, version)),
+            owner_link: Some(local_owner_link(
+                "document",
+                &id,
+                "attached_to",
+                LinkDirection::Outgoing,
+                version,
+                root.expected_version.as_deref(),
+            )),
         })
     } else {
         require_project_scope(&auth, Some(doc.project_id))?;

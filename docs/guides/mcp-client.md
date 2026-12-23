@@ -338,27 +338,51 @@ identified users. It is JSON null for legacy owners without an ID, for non-user
 owners, and when there is no authenticated user principal.
 
 Use `daruma_workspacegraph_context` with a task or plan node and `view=linked`
-to page through live plan memberships, current task relations and task-anchored
-documents. Each page rechecks the root and returns whole text fields. A
-workspace graph lineage string does not grant access.
+to page through live plan memberships, current task relations, comments,
+documents and non-deprecated artifacts. Each page rechecks the root and
+returns whole text fields. Both `linked` and `summary` accept a `budget` of
+1024–65536 bytes (default 8192). If the first item exceeds the budget, increase
+it and retry. Pass `next_cursor` as `cursor` with the same root for the next page.
+
+A workspace graph lineage string does not grant access.
 `daruma_get`, `daruma_search`, `daruma_doc_get`, and `daruma_plan_get` (detail view) accept
 `root_task_id` for a contextual read.
 
 ### Versioned owner links
 
-In `view=linked`, an optional `read_context.owner_link` identifies a target by
-`owner`, `kind` and `id`. Documents and artifacts use `owner: "daruma"`, their
-prefixed ID, `relation: "self"` and `direction: "outgoing"`. The version is the
-document revision number as a string or the artifact's committed tag.
-`daruma_doc_get` with `root_task_id` returns the same document link.
+In `view=linked`, the optional `read_context.owner_link` identifies a target by
+`owner`, `kind` and `id`. Local entities use `owner: "daruma"` and a prefixed ID.
+Direction is relative to the read root.
 
-A readable plan with a `source_ref` uses its single link for the source
-(`external`, `source`, ID equal to `source_ref`, `derived_from`, `outgoing`).
-Daruma does not contact the source. Its version is null and its resolution
-is `unverified`, as for a local target with no stored version.
+| Item | `relation` | `direction` |
+|---|---|---|
+| Root task or plan | `self` | `outgoing` |
+| Linked task | First edge of the path, one of `blocks`, `relates_to`, `duplicates`, `plan_task` | `outgoing` if the first edge leaves the root, `incoming` if it points to the root |
+| Comment on a reachable task | `comment_on` | `outgoing` |
+| Document or artifact attached to a reachable task | `attached_to` | `outgoing` |
+| Source of a linked plan | `derived_from` | `outgoing` |
 
-Only `resolution: "current"` confirms the version is current in this read.
-`stale` means the owner confirmed the pinned version is no longer current.
-Both require a version. Neither `unverified` (unknown or caller-supplied)
-nor `unavailable` (no owner response) confirms a version. Links grant no
-access. An unreadable item and its link are omitted just like a missing item.
+Membership points from plan to task. When several paths reach the same task,
+Daruma returns it once, using the lexicographically smallest pair
+`(relation, direction)`. With `root_task_id`, `daruma_doc_get` and the detail
+view of `daruma_plan_get` return the same links as the task-rooted graph.
+
+A linked plan with a visible `source_ref` uses `kind: "source"` and the original
+reference as its ID. HTTP and HTTPS sources use `owner: "external"`. Other
+references such as `note:...` and `self://...` use `owner: "daruma"`. For a
+plan-rooted read, Daruma omits the source link of any plan outside the
+token's project scope. Daruma does not contact the source.
+
+Pass an optional string `expected_version` to `daruma_workspacegraph_context`
+with `view=linked` or to `daruma_doc_get` with `root_task_id`. The comparison
+applies independently to each returned document. Its `version` is the current
+record revision as a string. Renaming, freezing or archiving the document also
+changes this revision. A known revision is `current` when the pin matches or
+is omitted, and `stale` when it differs. Both resolutions return the current
+revision. A missing revision gives `version: null` and `resolution: "unverified"`.
+
+Artifact versions are caller-supplied labels and always remain `unverified`,
+even when the label matches the pin. Tasks, comments, plans and source links
+have no confirmed version and are also `unverified`. The `unavailable` state
+means the owner did not respond. Links grant no access. An unreadable item
+and its link are omitted just like a missing item.

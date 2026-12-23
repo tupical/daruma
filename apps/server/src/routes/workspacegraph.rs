@@ -23,6 +23,7 @@ pub struct ContextQuery {
     pub view: Option<String>,
     pub cursor: Option<String>,
     pub budget: Option<usize>,
+    pub expected_version: Option<String>,
     #[serde(flatten)]
     pub node: NodeIdQuery,
     pub limit: Option<u32>,
@@ -135,6 +136,16 @@ pub async fn status(
     Ok(Json(status))
 }
 
+impl ContextQuery {
+    fn page_budget(&self) -> Result<usize, ApiError> {
+        let budget = self.budget.unwrap_or(8192);
+        if !(1024..=65536).contains(&budget) {
+            return Err(CoreError::validation("budget must be 1024..65536 bytes").into());
+        }
+        Ok(budget)
+    }
+}
+
 /// Traverse only projection relations whose writers check the endpoints. The graph
 /// sidecar also contains caller-declared lineage and cannot confer a read grant.
 async fn linked_context(
@@ -143,14 +154,9 @@ async fn linked_context(
     node: &str,
     q: &ContextQuery,
 ) -> Result<axum::response::Response, ApiError> {
-    use daruma_api_dto::query::{
-        AccessVia, LinkDirection, LinkResolution, OwnerLink, OwnerRef, ReadContext, RootRef,
-    };
+    use daruma_api_dto::query::{AccessVia, LinkDirection, OwnerRef, ReadContext, RootRef};
     use serde_json::{json, Value};
-    let budget = q.budget.unwrap_or(8192);
-    if !(512..=65536).contains(&budget) {
-        return Err(CoreError::validation("budget must be 512..65536 bytes").into());
-    }
+    let budget = q.page_budget()?;
     let mut tx = state.plans.begin_read().await?;
     let (root, key) = if let Some(raw) = node.strip_prefix("task:") {
         let id = super::parse_id(raw, "task")?;
@@ -184,15 +190,36 @@ async fn linked_context(
     };
     let limit = default_limit(q.limit) as usize;
     let nodes = daruma_storage::plan_repo::READ_CONTEXT_NODES;
-    let sql = format!("{nodes}, items(id,kind,title,body,owner,version,source_ref) AS (
-            SELECT t.id,'task',t.title,t.description,NULL,NULL,NULL FROM reachable r JOIN tasks t ON t.id=r.id
-            UNION ALL SELECT p.id,'plan',p.title,p.description,p.owner_json,NULL,p.source_ref FROM reachable r JOIN plans p ON p.id=r.id
+    // UNION bounds cycles by (id, first edge). Never re-enter the root through a sibling.
+    // Rank before attaching children so multiple paths cannot duplicate rows across pages.
+    let sql = format!("{nodes},
+        paths(id,relation,outgoing) AS (
+            SELECT id,NULL,NULL FROM scoped_roots
+            UNION SELECT b,coalesce(p.relation,e.relation),coalesce(p.outgoing,1)
+                FROM paths p JOIN edges e ON e.a=p.id WHERE b<>?1
+            UNION SELECT a,coalesce(p.relation,e.relation),coalesce(p.outgoing,0)
+                FROM paths p JOIN edges e ON e.b=p.id WHERE a<>?1),
+        linked AS (
+            SELECT * FROM (
+                SELECT *,row_number() OVER (PARTITION BY id ORDER BY relation,outgoing) AS rank
+                FROM paths
+            ) WHERE rank=1),
+        items(id,kind,title,body,owner,version,source_ref,relation,outgoing) AS (
+            SELECT t.id,'task',t.title,t.description,NULL,NULL,NULL,
+                coalesce(r.relation,'self'),coalesce(r.outgoing,1)
+                FROM linked r JOIN tasks t ON t.id=r.id
+            UNION ALL SELECT p.id,'plan',p.title,p.description,p.owner_json,NULL,
+                CASE WHEN ?10 OR json_type(?2)='null' OR p.project_id IN (SELECT value FROM json_each(?2))
+                    THEN p.source_ref END,'self',1
+                FROM linked r JOIN plans p ON p.id=r.id
             UNION ALL SELECT d.id,'document',d.title,d.content,NULL,
                 (SELECT CAST(MAX(version_number) AS TEXT) FROM entity_versions
-                 WHERE entity_type='document' AND entity_id=d.id),NULL
-                FROM reachable r JOIN documents d ON d.task_id=r.id WHERE ?5
-            UNION ALL SELECT a.id,'artifact',a.title,a.description,NULL,a.version,NULL FROM reachable r JOIN artifacts a ON a.task_id=r.id WHERE ?8
-            UNION ALL SELECT c.id,'comment','',c.body,NULL,NULL,NULL FROM reachable r JOIN comments c ON c.task_id=r.id WHERE ?9)
+                 WHERE entity_type='document' AND entity_id=d.id),NULL,'attached_to',1
+                FROM linked r JOIN documents d ON d.task_id=r.id WHERE ?5
+            UNION ALL SELECT a.id,'artifact',a.title,a.description,NULL,a.version,NULL,'attached_to',1
+                FROM linked r JOIN artifacts a ON a.task_id=r.id WHERE ?8 AND a.status!='deprecated'
+            UNION ALL SELECT c.id,'comment','',c.body,NULL,NULL,NULL,'comment_on',1
+                FROM linked r JOIN comments c ON c.task_id=r.id WHERE ?9)
          SELECT * FROM items WHERE id>?6 ORDER BY id LIMIT ?7");
     #[derive(sqlx::FromRow)]
     struct Item {
@@ -203,6 +230,8 @@ async fn linked_context(
         owner: Option<String>,
         version: Option<String>,
         source_ref: Option<String>,
+        relation: String,
+        outgoing: bool,
     }
     let rows = sqlx::query_as::<_, Item>(&sql)
         .bind(&key)
@@ -216,6 +245,7 @@ async fn linked_context(
         .bind((limit + 1) as i64)
         .bind(auth.require(Capability::ProjectRead).is_ok())
         .bind(auth.require(Capability::CommentRead).is_ok())
+        .bind(matches!(root, RootRef::Task(_)))
         .fetch_all(&mut *tx)
         .await
         .map_err(|e| CoreError::storage(e.to_string()))?;
@@ -245,18 +275,21 @@ async fn linked_context(
             owner_ref: owner,
             is_foreign: owner.is_foreign(auth.user_principal().map(|u| u.as_uuid())),
             access_via,
-            owner_link: match kind {
-                "document" | "artifact" => Some(super::local_owner_link(kind, id, item.version)),
-                "plan" => item.source_ref.map(|id| OwnerLink {
-                    owner: "external".into(),
-                    kind: "source".into(),
+            owner_link: if kind == "plan" && id != &key {
+                item.source_ref.as_deref().map(super::plan_source_link)
+            } else {
+                Some(super::local_owner_link(
+                    kind,
                     id,
-                    version: None,
-                    relation: "derived_from".into(),
-                    direction: LinkDirection::Outgoing,
-                    resolution: LinkResolution::Unverified,
-                }),
-                _ => None,
+                    &item.relation,
+                    if item.outgoing {
+                        LinkDirection::Outgoing
+                    } else {
+                        LinkDirection::Incoming
+                    },
+                    item.version,
+                    q.expected_version.as_deref(),
+                ))
             },
         };
         let row =
@@ -294,12 +327,7 @@ pub async fn context(
         .await
         .map_err(ApiError::from)?;
     if q.view.as_deref() == Some("summary") {
-        let budget = q.budget.unwrap_or(8192);
-        if !(512..=65536).contains(&budget) {
-            return Err(ApiError::from(CoreError::validation(
-                "budget must be 512..65536 bytes",
-            )));
-        }
+        let budget = q.page_budget()?;
         let after: [String; 3] = match q.cursor {
             None => Default::default(),
             Some(cursor) => serde_json::from_str(&cursor)
