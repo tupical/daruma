@@ -857,10 +857,8 @@ async fn anchored_readers_expose_only_content_attached_to_the_readable_task() {
     let (s,created) = json_post(h.router.clone(),&h.admin_token,"/v1/documents",
         &json!({"new_doc":{"kind":"interview","project_id":b,"task_id":root,"title":"Interview","content":text}}).to_string()).await;
     assert_eq!(s, StatusCode::CREATED, "{created}");
-    let path = format!(
-        "/v1/documents/{}",
-        created["data"]["document_id"].as_str().unwrap()
-    );
+    let doc_id = created["data"]["document_id"].as_str().unwrap();
+    let path = format!("/v1/documents/{doc_id}");
     let (s, doc) = json_get(
         h.router.clone(),
         &token,
@@ -870,6 +868,9 @@ async fn anchored_readers_expose_only_content_attached_to_the_readable_task() {
     assert_eq!(s, StatusCode::OK, "{doc}");
     assert_eq!(doc["document"]["content"], text);
     assert_eq!(doc["read_context"]["root_ref"]["task"], root);
+    let mut link = json!({"owner":"daruma","kind":"document","id":format!("doc_{doc_id}"),
+        "version":"1","relation":"self","direction":"outgoing","resolution":"current"});
+    assert_eq!(doc["read_context"]["owner_link"], link);
     for other in [path.clone(), format!("{path}?root_task_id={hidden}")] {
         assert_eq!(
             json_get(h.router.clone(), &token, &other).await.0,
@@ -906,7 +907,41 @@ async fn anchored_readers_expose_only_content_attached_to_the_readable_task() {
     assert_eq!(s, StatusCode::OK, "{page}");
     let items = page["items"].as_array().unwrap();
     assert_eq!(items.len(), 4, "{page}");
-    assert!(items.iter().any(|row| row["body"] == text));
+    let document = items.iter().find(|row| row["body"] == text).unwrap();
+    assert_eq!(document["read_context"]["owner_link"], link);
+    let (s, result) = json_post(
+        h.router.clone(),
+        &h.admin_token,
+        &format!("{path}/append"),
+        r#"{"content":"Revision"}"#,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{result}");
+    link["version"] = json!("2");
+    let (s, page) = json_get(h.router.clone(), &token, &graph).await;
+    assert_eq!(s, StatusCode::OK, "{page}");
+    assert_eq!(
+        linked_item(&page, "document")["read_context"]["owner_link"],
+        link
+    );
+    let detail = format!("{path}?root_task_id={root}");
+    let (s, doc) = json_get(h.router.clone(), &token, &detail).await;
+    assert_eq!(s, StatusCode::OK, "{doc}");
+    assert_eq!(doc["read_context"]["owner_link"], link);
+
+    let no_docs = token_for(&h, &a).await;
+    let (s, page) = json_get(h.router.clone(), &no_docs, &graph).await;
+    assert_eq!(s, StatusCode::OK, "{page}");
+    assert!(!page.to_string().contains(doc_id));
+    assert!(!page.to_string().contains("Interview"));
+    assert!(page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|row| row["kind"] != "document" && row["read_context"].get("owner_link").is_none()));
+    let (s, body) = json_get(h.router.clone(), &no_docs, &detail).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert!(!body.to_string().contains(doc_id));
     let (s, _) = json_get(
         h.router.clone(),
         &token,
@@ -914,6 +949,127 @@ async fn anchored_readers_expose_only_content_attached_to_the_readable_task() {
     )
     .await;
     assert_eq!(s, StatusCode::FORBIDDEN);
+}
+
+fn linked_item<'a>(page: &'a Value, kind: &str) -> &'a Value {
+    page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["kind"] == kind)
+        .unwrap_or_else(|| panic!("no {kind} in {page}"))
+}
+
+#[tokio::test]
+async fn linked_plan_source_requires_a_readable_plan() {
+    let h = test_app().await;
+    let project = create_project(&h, "Source").await;
+    let source = "https://example.com/issues/42";
+    let (s, events) = json_post(
+        h.router.clone(),
+        &h.admin_token,
+        "/v1/commands",
+        &json!({"command":{"type":"materialize_plan",
+            "plan":{"project_id":project,"title":"Import","owner":{"kind":"user"},
+                    "source":{"ref":source,"note":"private source metadata"}},
+            "tasks":[{"title":"Review"}]}})
+        .to_string(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{events}");
+    let task = created_id(&events, "task_created", "task");
+    let plan = created_id(&events, "plan_created", "plan");
+    let graph = format!("/v1/workspacegraph/context?node_id=task:{task}&view=linked");
+    let reader = token_for(&h, &project).await;
+    let (s, page) = json_get(h.router.clone(), &reader, &graph).await;
+    assert_eq!(s, StatusCode::OK, "{page}");
+    assert_eq!(
+        linked_item(&page, "plan")["read_context"]["owner_link"],
+        json!({"owner":"external","kind":"source","id":source,"version":null,
+            "relation":"derived_from","direction":"outgoing","resolution":"unverified"})
+    );
+    assert!(!page.to_string().contains("private source metadata"));
+
+    let (tasks_only, _) = mint_pat(
+        &h.auth_store(),
+        [Capability::TaskRead].into(),
+        ProjectFilter::All,
+    )
+    .await;
+    let (s, page) = json_get(h.router.clone(), &tasks_only, &graph).await;
+    assert_eq!(s, StatusCode::OK, "{page}");
+    assert!(!page.to_string().contains(source));
+    assert!(!page.to_string().contains(&plan));
+
+    let other = create_project(&h, "Other").await;
+    let outsider = token_for(&h, &other).await;
+    let plan_graph = format!("/v1/workspacegraph/context?node_id=plan:{plan}&view=linked");
+    for path in [graph, plan_graph] {
+        let (s, body) = json_get(h.router.clone(), &outsider, &path).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{body}");
+        assert!(!body.to_string().contains(source));
+        assert!(!body.to_string().contains(&plan));
+    }
+}
+
+#[tokio::test]
+async fn linked_artifact_reports_only_the_committed_version() {
+    let h = test_app().await;
+    let project = create_project(&h, "Release").await;
+    let task = create_task(&h, &project, "Build").await;
+    let uri = "artifact://build/output";
+    let (s, result) = json_post(
+        h.router.clone(),
+        &h.admin_token,
+        "/v1/artifacts",
+        &json!({"title":"Output","uri":uri,"task_id":task,"project_id":project}).to_string(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{result}");
+    let id = result["data"]["artifact"]["id"].as_str().unwrap();
+    let graph = format!("/v1/workspacegraph/context?node_id=task:{task}&view=linked");
+    let reader = token_for(&h, &project).await;
+    let (s, page) = json_get(h.router.clone(), &reader, &graph).await;
+    assert_eq!(s, StatusCode::OK, "{page}");
+    let mut link = json!({"owner":"daruma","kind":"artifact","id":format!("art_{id}"),
+        "version":null,"relation":"self","direction":"outgoing","resolution":"unverified"});
+    assert_eq!(
+        linked_item(&page, "artifact")["read_context"]["owner_link"],
+        link
+    );
+
+    let daruma_storage::ReserveOutcome::Reserved { leases } = h
+        .state
+        .work_leases
+        .try_reserve_targets(
+            h.admin_agent_id,
+            task.parse().unwrap(),
+            None,
+            vec![uri.into()],
+            daruma_domain::LeaseMode::Exclusive,
+            chrono::Duration::minutes(5),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("artifact lease was not reserved")
+    };
+    let (s, result) = json_post(
+        h.router.clone(),
+        &h.admin_token,
+        &format!("/v1/artifacts/{id}/commit-write"),
+        &json!({"fencing_token":leases[0].fencing_token,"version":"v1.2"}).to_string(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{result}");
+    let (s, page) = json_get(h.router.clone(), &reader, &graph).await;
+    assert_eq!(s, StatusCode::OK, "{page}");
+    link["version"] = json!("v1.2");
+    link["resolution"] = json!("current");
+    assert_eq!(
+        linked_item(&page, "artifact")["read_context"]["owner_link"],
+        link
+    );
 }
 
 async fn dispatch(client: &ApiClient, name: &str, arguments: Value) -> Value {

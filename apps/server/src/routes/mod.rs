@@ -69,6 +69,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::Row;
 
+use daruma_api_dto::query::{LinkDirection, LinkResolution, OwnerLink};
 use daruma_api_dto::{MutationResponse, MutationWarning};
 
 use crate::{
@@ -9175,6 +9176,23 @@ fn optional_root_task<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<T
     raw.parse().map(Some).map_err(serde::de::Error::custom)
 }
 
+fn local_owner_link(kind: &str, id: &str, version: Option<String>) -> OwnerLink {
+    let version = version.filter(|v| !v.trim().is_empty());
+    OwnerLink {
+        owner: "daruma".into(),
+        kind: kind.into(),
+        id: id.into(),
+        relation: "self".into(),
+        direction: LinkDirection::Outgoing,
+        resolution: if version.is_some() {
+            LinkResolution::Current
+        } else {
+            LinkResolution::Unverified
+        },
+        version,
+    }
+}
+
 /// `GET /v1/documents/{id}` — fetch a single document.
 async fn get_document(
     auth: axum::Extension<AuthContext>,
@@ -9209,12 +9227,21 @@ async fn get_document(
         {
             return Err(project_access_denied());
         }
+        let id = id.to_string();
+        let version = sqlx::query_scalar(
+            "SELECT CAST(MAX(version_number) AS TEXT) FROM entity_versions \
+             WHERE entity_type = 'document' AND entity_id = ?",
+        )
+        .bind(&id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| CoreError::storage(e.to_string()))?;
         Some(ReadContext {
             root_ref: RootRef::Task(task),
             owner_ref: OwnerRef::Workspace,
             is_foreign: None,
             access_via: AccessVia::DocumentTask,
-            owner_link: None,
+            owner_link: Some(local_owner_link("document", &id, version)),
         })
     } else {
         require_project_scope(&auth, Some(doc.project_id))?;

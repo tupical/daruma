@@ -343,3 +343,22 @@ documents. Each page rechecks the root and returns whole text fields. A
 workspace graph lineage string does not grant access.
 `daruma_get`, `daruma_search`, `daruma_doc_get`, and `daruma_plan_get` (detail view) accept
 `root_task_id` for a contextual read.
+
+### Versioned owner links
+
+In `view=linked`, an optional `read_context.owner_link` identifies a target by
+`owner`, `kind` and `id`. Documents and artifacts use `owner: "daruma"`, their
+prefixed ID, `relation: "self"` and `direction: "outgoing"`. The version is the
+document revision number as a string or the artifact's committed tag.
+`daruma_doc_get` with `root_task_id` returns the same document link.
+
+A readable plan with a `source_ref` uses its single link for the source
+(`external`, `source`, ID equal to `source_ref`, `derived_from`, `outgoing`).
+Daruma does not contact the source. Its version is null and its resolution
+is `unverified`, as for a local target with no stored version.
+
+Only `resolution: "current"` confirms the version is current in this read.
+`stale` means the owner confirmed the pinned version is no longer current.
+Both require a version. Neither `unverified` (unknown or caller-supplied)
+nor `unavailable` (no owner response) confirms a version. Links grant no
+access. An unreadable item and its link are omitted just like a missing item.

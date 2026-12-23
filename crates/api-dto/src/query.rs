@@ -686,9 +686,7 @@ pub struct ReadContext {
     #[serde(deserialize_with = "Option::deserialize")]
     pub is_foreign: Option<bool>,
     pub access_via: AccessVia,
-    /// Versioned link to the product that owns the target body, when the
-    /// context reaches it through a cross-product reference (P2). Absent for
-    /// root-local reads.
+    /// Versioned target or source reference, when available for this item.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_link: Option<OwnerLink>,
 }
@@ -701,27 +699,60 @@ pub enum LinkDirection {
     Outgoing,
 }
 
-/// Outcome of the caller's access check on the link target.
+/// What the owner confirmed about the target version during this read.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum TargetAccess {
-    Verified,
-    Denied,
+pub enum LinkResolution {
+    Current,
+    Stale,
+    Unverified,
     Unavailable,
 }
 
-/// A versioned reference to an entity whose body belongs to another product.
-/// The owner keeps the entity; Daruma only carries the identity, version,
-/// relation kind, direction and the checked access outcome.
+/// A reference to a target in its owner's namespace. It grants no access.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub struct OwnerLink {
     pub owner: String,
+    pub kind: String,
     pub id: String,
     pub version: Option<String>,
     pub relation: String,
     pub direction: LinkDirection,
-    pub target_access: TargetAccess,
+    pub resolution: LinkResolution,
+}
+
+impl OwnerLink {
+    fn validate(&self) -> Result<(), &'static str> {
+        if matches!(
+            self.resolution,
+            LinkResolution::Current | LinkResolution::Stale
+        ) && self
+            .version
+            .as_deref()
+            .unwrap_or_default()
+            .trim()
+            .is_empty()
+        {
+            return Err("current and stale owner links require a version");
+        }
+        Ok(())
+    }
+}
+
+impl Serialize for OwnerLink {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.validate().map_err(serde::ser::Error::custom)?;
+        Self::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for OwnerLink {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let link = Self::deserialize(deserializer)?;
+        link.validate().map_err(serde::de::Error::custom)?;
+        Ok(link)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
@@ -1164,23 +1195,46 @@ mod tests {
 #[cfg(test)]
 mod owner_link_tests {
     use super::*;
-    #[test]
-    fn read_context_accepts_legacy_shape_and_carries_versioned_link() {
-        let id = uuid::Uuid::new_v4();
-        let legacy = serde_json::json!({"owner_ref":{"kind":"user","id":id},"root_ref":{"task":id},
-            "is_foreign":false,"access_via":"plan_knowledge"});
-        let parsed: ReadContext = serde_json::from_value(legacy).unwrap();
-        assert!(parsed.owner_link.is_none());
-        assert!(serde_json::to_value(&parsed).unwrap().get("owner_link").is_none());
+    use serde_json::{json, Value};
 
-        let linked = serde_json::json!({"owner_ref":{"kind":"workspace"},"root_ref":{"task":id},
-            "is_foreign":null,"access_via":"plan_knowledge",
-            "owner_link":{"owner":"kioku","id":"k-1","version":"2026-12-23T00:00:00Z",
-            "relation":"plan_knowledge","direction":"outgoing","target_access":"verified"}});
-        let parsed: ReadContext = serde_json::from_value(linked).unwrap();
-        let link = parsed.owner_link.unwrap();
-        assert_eq!(link.owner, "kioku");
-        assert_eq!(link.direction, LinkDirection::Outgoing);
-        assert_eq!(link.target_access, TargetAccess::Verified);
+    #[test]
+    fn read_context_round_trips_with_and_without_owner_link() {
+        let id = uuid::Uuid::new_v4();
+        let mut context = json!({"owner_ref":{"kind":"user","id":id},"root_ref":{"task":id},
+            "is_foreign":false,"access_via":"plan_knowledge"});
+        let legacy: ReadContext = serde_json::from_value(context.clone()).unwrap();
+        assert_eq!(serde_json::to_value(legacy).unwrap(), context);
+
+        context["owner_link"] = json!({"owner":"kioku","kind":"knowledge","id":"k-1",
+            "version":"v2","relation":"plan_knowledge","direction":"outgoing","resolution":"current"});
+        let linked: ReadContext = serde_json::from_value(context.clone()).unwrap();
+        assert_eq!(serde_json::to_value(linked).unwrap(), context);
+        context["unexpected"] = json!(true);
+        assert!(serde_json::from_value::<ReadContext>(context).is_err());
+    }
+
+    #[test]
+    fn confirmed_resolutions_require_a_version() {
+        let mut link = json!({"owner":"daruma","kind":"artifact","id":"a",
+            "relation":"self","direction":"outgoing"});
+        for resolution in ["current", "stale"] {
+            link["resolution"] = json!(resolution);
+            link.as_object_mut().unwrap().remove("version");
+            assert!(serde_json::from_value::<OwnerLink>(link.clone()).is_err());
+            link["version"] = Value::Null;
+            assert!(serde_json::from_value::<OwnerLink>(link.clone()).is_err());
+            link["version"] = json!("v1");
+            let mut parsed: OwnerLink = serde_json::from_value(link.clone()).unwrap();
+            parsed.version = None;
+            assert!(serde_json::to_value(parsed).is_err());
+        }
+        link["version"] = Value::Null;
+        for resolution in ["unverified", "unavailable"] {
+            link["resolution"] = json!(resolution);
+            let parsed: OwnerLink = serde_json::from_value(link.clone()).unwrap();
+            assert_eq!(serde_json::to_value(parsed).unwrap(), link);
+        }
+        link["resolution"] = json!("denied");
+        assert!(serde_json::from_value::<OwnerLink>(link).is_err());
     }
 }

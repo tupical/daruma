@@ -143,7 +143,9 @@ async fn linked_context(
     node: &str,
     q: &ContextQuery,
 ) -> Result<axum::response::Response, ApiError> {
-    use daruma_api_dto::query::{AccessVia, OwnerRef, ReadContext, RootRef};
+    use daruma_api_dto::query::{
+        AccessVia, LinkDirection, LinkResolution, OwnerLink, OwnerRef, ReadContext, RootRef,
+    };
     use serde_json::{json, Value};
     let budget = q.budget.unwrap_or(8192);
     if !(512..=65536).contains(&budget) {
@@ -182,14 +184,27 @@ async fn linked_context(
     };
     let limit = default_limit(q.limit) as usize;
     let nodes = daruma_storage::plan_repo::READ_CONTEXT_NODES;
-    let sql = format!("{nodes}, items(id,kind,title,body,owner) AS (
-            SELECT t.id,'task',t.title,t.description,NULL FROM reachable r JOIN tasks t ON t.id=r.id
-            UNION ALL SELECT p.id,'plan',p.title,p.description,p.owner_json FROM reachable r JOIN plans p ON p.id=r.id
-            UNION ALL SELECT d.id,'document',d.title,d.content,NULL FROM reachable r JOIN documents d ON d.task_id=r.id WHERE ?5
-            UNION ALL SELECT a.id,'artifact',a.title,a.description,NULL FROM reachable r JOIN artifacts a ON a.task_id=r.id WHERE ?8
-            UNION ALL SELECT c.id,'comment','',c.body,NULL FROM reachable r JOIN comments c ON c.task_id=r.id WHERE ?9)
-         SELECT id,kind,title,body,owner FROM items WHERE id>?6 ORDER BY id LIMIT ?7");
-    let rows: Vec<(String, String, String, String, Option<String>)> = sqlx::query_as(&sql)
+    let sql = format!("{nodes}, items(id,kind,title,body,owner,version,source_ref) AS (
+            SELECT t.id,'task',t.title,t.description,NULL,NULL,NULL FROM reachable r JOIN tasks t ON t.id=r.id
+            UNION ALL SELECT p.id,'plan',p.title,p.description,p.owner_json,NULL,p.source_ref FROM reachable r JOIN plans p ON p.id=r.id
+            UNION ALL SELECT d.id,'document',d.title,d.content,NULL,
+                (SELECT CAST(MAX(version_number) AS TEXT) FROM entity_versions
+                 WHERE entity_type='document' AND entity_id=d.id),NULL
+                FROM reachable r JOIN documents d ON d.task_id=r.id WHERE ?5
+            UNION ALL SELECT a.id,'artifact',a.title,a.description,NULL,a.version,NULL FROM reachable r JOIN artifacts a ON a.task_id=r.id WHERE ?8
+            UNION ALL SELECT c.id,'comment','',c.body,NULL,NULL,NULL FROM reachable r JOIN comments c ON c.task_id=r.id WHERE ?9)
+         SELECT * FROM items WHERE id>?6 ORDER BY id LIMIT ?7");
+    #[derive(sqlx::FromRow)]
+    struct Item {
+        id: String,
+        kind: String,
+        title: String,
+        body: String,
+        owner: Option<String>,
+        version: Option<String>,
+        source_ref: Option<String>,
+    }
+    let rows = sqlx::query_as::<_, Item>(&sql)
         .bind(&key)
         .bind(daruma_storage::PlanRepo::root_projects_json(
             &auth.scope.projects,
@@ -207,8 +222,11 @@ async fn linked_context(
     let mut page = json!({"items":[],"next_cursor":null,"has_more":false});
     let mut items = Vec::new();
     let mut size = 0;
-    for (index, (id, kind, title, body, stored)) in rows.iter().take(limit).enumerate() {
-        let owner = match stored {
+    let count = rows.len();
+    for (index, item) in rows.into_iter().take(limit).enumerate() {
+        let id = &item.id;
+        let kind = item.kind.as_str();
+        let owner = match item.owner.as_deref() {
             Some(raw) => OwnerRef::from_stored(
                 &serde_json::from_str(raw).map_err(|_| CoreError::storage("invalid plan owner"))?,
             ),
@@ -227,10 +245,23 @@ async fn linked_context(
             owner_ref: owner,
             is_foreign: owner.is_foreign(auth.user_principal().map(|u| u.as_uuid())),
             access_via,
-            owner_link: None,
+            owner_link: match kind {
+                "document" | "artifact" => Some(super::local_owner_link(kind, id, item.version)),
+                "plan" => item.source_ref.map(|id| OwnerLink {
+                    owner: "external".into(),
+                    kind: "source".into(),
+                    id,
+                    version: None,
+                    relation: "derived_from".into(),
+                    direction: LinkDirection::Outgoing,
+                    resolution: LinkResolution::Unverified,
+                }),
+                _ => None,
+            },
         };
-        let row = json!({"id":id,"kind":kind,"title":title,"body":body,"read_context":context});
-        let more = index + 1 < rows.len();
+        let row =
+            json!({"id":id,"kind":kind,"title":item.title,"body":item.body,"read_context":context});
+        let more = index + 1 < count;
         let cursor = more.then(|| json!([root, id]).to_string());
         let candidate = json!({"items":[],"next_cursor":cursor,"has_more":more});
         size += row.to_string().len() + usize::from(index > 0);
