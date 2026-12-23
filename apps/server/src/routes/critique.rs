@@ -50,6 +50,13 @@ pub(super) async fn run(
         .ok()
         .zip(std::env::var("MEISEI_CRITIQUE_PLATFORM_SECRET").ok())
         .filter(|(url, secret)| !url.trim().is_empty() && !secret.trim().is_empty());
+    if endpoint
+        .as_ref()
+        .is_some_and(|(url, _)| !critique_url_allowed(url))
+    {
+        tracing::warn!("MEISEI_CRITIQUE_URL must be https or loopback http; evaluating locally");
+        endpoint = None;
+    }
     let mut evaluated = None;
     // Never hold a SQLite writer across HTTP. Recheck scope, policy, revision and receipt on return.
     let (mut tx, plan, policy, revision, code_revision, coverage) = loop {
@@ -354,6 +361,29 @@ async fn local_signals(
 
 const CONTRACT: &str = "critique.v1";
 
+/// Snapshot prose must not leave the machine over plain http unless to loopback.
+fn critique_url_allowed(url: &str) -> bool {
+    reqwest::Url::parse(url.trim()).is_ok_and(|url| match url.scheme() {
+        "https" => true,
+        "http" => matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")),
+        _ => false,
+    })
+}
+
+/// Lens and title are fixed per key; never trust prose from a remote service.
+fn canonical_signal(key: &str) -> Option<(&'static str, &'static str)> {
+    Some(match key {
+        "tracked_dotenv" => ("security", "Local observer reports a tracked .env entry. Check whether it is intended for publication."),
+        "node_lock" => ("env", "Local observer found a root package.json without a recognised root lockfile. Check the install environment."),
+        "blocked_task" => ("resilience", "An unfinished task depends on a cancelled task. Check the fallback."),
+        "criteria" => ("verification", "The plan has no structured success criteria. Check how completion will be verified."),
+        "source_copy" => ("reuse", "Local observer reports identical source files directly under src/. Compare their callers and ownership before sharing an implementation."),
+        "repeated_title" => ("reuse", "Plan tasks share a title. Check whether they cover different work."),
+        "empty_plan" => ("decomposition", "The plan has no tasks or subplans. Check whether it needs work items."),
+        _ => return None,
+    })
+}
+
 async fn plan_snapshot_json(
     conn: &mut sqlx::SqliteConnection,
     plan: &Plan,
@@ -485,8 +515,12 @@ async fn remote_evaluate(
     }
     let code = &snapshot["code"];
     let mut seen = std::collections::HashSet::new();
+    let mut findings = Vec::with_capacity(report.findings.len());
     for f in &report.findings {
-        let valid = match (f.lens.as_str(), f.key.as_str()) {
+        let Some((lens, title)) = canonical_signal(&f.key) else {
+            return Err("invalid finding");
+        };
+        let valid = match (lens, f.key.as_str()) {
             ("security", "tracked_dotenv") => code["tracked_dotenv"] == true,
             ("env", "node_lock") => code["npm_without_lock"] == true,
             ("reuse", "source_copy") => code["repeated_source_blob"] == true,
@@ -497,18 +531,21 @@ async fn remote_evaluate(
             _ => false,
         };
         if !valid
+            || f.lens != lens
             || !seen.insert(&f.key)
-            || f.title.trim().is_empty()
-            || f.title.chars().count() > 160
-            || f.title.chars().any(char::is_control)
             || snapshot["policy"]["lenses"]
                 .as_array()
-                .is_some_and(|l| !l.iter().any(|lens| lens == &f.lens))
+                .is_some_and(|l| !l.iter().any(|l| l == lens))
         {
             return Err("invalid finding");
         }
+        findings.push(Signal {
+            lens: lens.to_string(),
+            key: f.key.clone(),
+            title: title.to_string(),
+        });
     }
-    Ok(report.findings)
+    Ok(findings)
 }
 
 #[cfg(test)]
@@ -570,5 +607,30 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[test]
+    fn critique_url_and_canonical_titles_are_restricted() {
+        for ok in [
+            "http://127.0.0.1:8095",
+            "http://localhost:8095/",
+            "http://[::1]:8095",
+            "https://critique.example",
+        ] {
+            assert!(critique_url_allowed(ok), "{ok}");
+        }
+        for bad in [
+            "http://critique.example",
+            "http://127.0.0.1.evil.example",
+            "http://user@evil.example:8095",
+            "ftp://127.0.0.1",
+            "https://",
+            "",
+        ] {
+            assert!(!critique_url_allowed(bad), "{bad}");
+        }
+        assert_eq!(canonical_signal("empty_plan").unwrap().0, "decomposition");
+        assert_eq!(canonical_signal("criteria").unwrap().0, "verification");
+        assert!(canonical_signal("other").is_none());
     }
 }

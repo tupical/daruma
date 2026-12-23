@@ -12,6 +12,7 @@ use hmac::{Hmac, Mac};
 use serde_json::{json, Value};
 
 const SECRET: &str = "local-test-only";
+static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 async fn create(app: &TestApp, command: Value, entity: &str) -> String {
     let (status, body) = json_post(
@@ -33,6 +34,7 @@ async fn create(app: &TestApp, command: Value, entity: &str) -> String {
 
 #[tokio::test]
 async fn signed_critique_persists_once_and_falls_back_on_failure() {
+    let _env = ENV_LOCK.lock().await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     std::env::set_var(
         "MEISEI_CRITIQUE_URL",
@@ -113,7 +115,11 @@ async fn signed_critique_persists_once_and_falls_back_on_failure() {
     let revision = &preflight["plan_revision"];
     let request = json!({"client_command_id":uuid::Uuid::new_v4()});
     let report = run(request.clone()).await;
-    assert_eq!(report["findings"][0]["title"], "Remote review", "{report}");
+    assert_eq!(
+        report["findings"][0]["title"],
+        "The plan has no tasks or subplans. Check whether it needs work items.",
+        "{report}"
+    );
     let (headers, req) = calls.try_recv().unwrap();
     let token = headers["authorization"]
         .to_str()
@@ -149,7 +155,10 @@ async fn signed_critique_persists_once_and_falls_back_on_failure() {
         "SELECT title FROM audit_findings WHERE check_key='critique.empty_plan' AND plan_revision=?",
     )
         .bind(revision.as_str().unwrap()).fetch_one(&app.pool).await.unwrap();
-    assert_eq!(stored, "Remote review");
+    assert_eq!(
+        stored,
+        "The plan has no tasks or subplans. Check whether it needs work items."
+    );
 
     let stale = run(json!({"code":{"mode":"not_applicable"}})).await;
     assert_eq!(stale["findings"][0]["lens"], "verification", "{stale}");
@@ -171,5 +180,180 @@ async fn signed_critique_persists_once_and_falls_back_on_failure() {
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(calls.len(), 3);
+    server.abort();
+}
+
+#[tokio::test]
+async fn remote_merge_filters_unknown_signals_and_falls_back_on_bad_reports() {
+    let _env = ENV_LOCK.lock().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    std::env::set_var(
+        "MEISEI_CRITIQUE_URL",
+        format!("http://{}", listener.local_addr().unwrap()),
+    );
+    std::env::set_var("MEISEI_CRITIQUE_PLATFORM_SECRET", SECRET);
+    let app = test_app().await;
+    let handle = |Json(req): Json<Value>| async move {
+        let snap = &req["params"]["arguments"]["snapshot"];
+        let n = snap["tasks"].as_array().unwrap().len();
+        let finding = |lens: &str, key: &str| json!({"lens":lens,"key":key,"title":"forged"});
+        let report = json!({
+            "contract_version":"critique.v1", "plan_revision":snap["plan_revision"],
+            "coverage": if snap["code"]["mode"] == "observed" { json!("self_reported") } else { snap["code"]["mode"].clone() },
+            "test_execution":"unknown",
+            "findings": match n {
+                2 => vec![finding("security","tracked_dotenv"), finding("env","node_lock"), finding("reuse","source_copy")],
+                1 => vec![finding("decomposition","empty_plan")],
+                _ => vec![],
+            }
+        });
+        if n == 3 {
+            let result =
+                json!({"isError":false,"structuredContent":report,"pad":"x".repeat(65 * 1024)});
+            return (
+                StatusCode::OK,
+                Json(json!({"jsonrpc":"2.0","id":req["id"],"result":result})),
+            );
+        }
+        if n == 0 {
+            return (
+                StatusCode::OK,
+                Json(json!({"jsonrpc":"2.0","id":req["id"],"result":"garbage"})),
+            );
+        }
+        let result = json!({"isError":false,"structuredContent":report});
+        (
+            StatusCode::OK,
+            Json(json!({"jsonrpc":"2.0","id":req["id"],"result":result})),
+        )
+    };
+    let stub = Router::new().route("/v1/mcp", post(handle));
+    let server = tokio::spawn(async move { axum::serve(listener, stub).await.unwrap() });
+    let project = create(
+        &app,
+        json!({"type":"create_project","title":"Test"}),
+        "project",
+    )
+    .await;
+    let mut plans = Vec::new();
+    let mut tasks_by_plan = Vec::new();
+    for (tasks, criteria) in [
+        (2usize, vec!["verified"]),
+        (1, vec!["verified"]),
+        (0, vec![]),
+        (3, vec!["verified"]),
+    ] {
+        let plan = create(
+            &app,
+            json!({"type":"create_plan","plan":{"project_id":project,"title":"Plan",
+                "owner":{"kind":"user"},"success_criteria":criteria}}),
+            "plan",
+        )
+        .await;
+        let mut tasks_ids = Vec::new();
+        for _ in 0..tasks {
+            let task = create(
+                &app,
+                json!({"type":"create_task","task":{"title":"Same title","project_id":project}}),
+                "task",
+            )
+            .await;
+            let (status, body) = json_post(
+                app.router.clone(),
+                &app.admin_token,
+                "/v1/commands",
+                &json!({"command":{"type":"add_plan_task","plan_id":plan,"task_id":task}})
+                    .to_string(),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            tasks_ids.push(task);
+        }
+        let path = format!("/v1/plans/{plan}/critique");
+        let (status, pre) = json_post(
+            app.router.clone(),
+            &app.admin_token,
+            &path,
+            &json!({"preflight":true}).to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{pre}");
+        let mut request = json!({"plan_revision":pre["plan_revision"]});
+        if matches!(tasks, 1 | 2) {
+            request["code"] = json!({"mode":"observed","commit":"A".repeat(40),
+                "tracked_dotenv":true,"npm_without_lock":true,"repeated_source_blob":true});
+        }
+        let (status, body) = json_post(
+            app.router.clone(),
+            &app.admin_token,
+            &path,
+            &request.to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let visible: Vec<_> = body["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| {
+                assert_ne!(f["title"], "forged");
+                f["lens"].as_str().unwrap().to_string()
+            })
+            .collect();
+        plans.push(visible);
+        tasks_by_plan.push((
+            pre["plan_revision"].as_str().unwrap().to_string(),
+            tasks_ids,
+        ));
+    }
+    let keys_for = |revision: String| {
+        let pool = app.pool.clone();
+        async move {
+            let mut keys: Vec<String> =
+                sqlx::query_scalar("SELECT check_key FROM audit_findings WHERE plan_revision=?")
+                    .bind(revision)
+                    .fetch_all(&pool)
+                    .await
+                    .unwrap();
+            keys.sort();
+            keys
+        }
+    };
+    // A: remote 3 signals + local repeated_title survives the cap; forged titles are ignored.
+    let mut a_keys: Vec<_> = keys_for(tasks_by_plan[0].0.clone())
+        .await
+        .iter()
+        .map(|k| {
+            k.trim_start_matches("critique.")
+                .split('.')
+                .next()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    a_keys.sort();
+    assert_eq!(
+        a_keys,
+        [
+            "node_lock",
+            "repeated_title",
+            "source_copy",
+            "tracked_dotenv"
+        ]
+    );
+    assert_eq!(plans[0].len(), 3);
+    // B: remote empty_plan is filtered when the local snapshot does not confirm it.
+    assert!(plans[1].is_empty(), "{:?}", plans[1]);
+    assert!(keys_for(tasks_by_plan[1].0.clone()).await.is_empty());
+    // C: malformed report falls back to local evaluation.
+    let mut c: Vec<_> = plans[2].iter().map(|s| s.as_str()).collect();
+    c.sort();
+    assert_eq!(c, ["decomposition", "verification"]);
+    // D: an oversized report also falls back; repeated_title comes from local rules.
+    assert_eq!(plans[3], ["reuse"]);
+    assert_eq!(
+        keys_for(tasks_by_plan[3].0.clone()).await,
+        ["critique.repeated_title"]
+    );
     server.abort();
 }

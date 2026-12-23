@@ -46,7 +46,7 @@ standalone MeiSei `critique-server`, set both variables **on the Daruma server**
 
 | Variable | Value |
 |----------|-------|
-| `MEISEI_CRITIQUE_URL` | Trusted service base URL, typically `http://127.0.0.1:8095`. |
+| `MEISEI_CRITIQUE_URL` | Trusted service base URL: `https://…` or loopback `http://` (`127.0.0.1`, `localhost`, `[::1]`), typically `http://127.0.0.1:8095`. Other URLs are ignored and evaluation stays local. |
 | `MEISEI_CRITIQUE_PLATFORM_SECRET` | Shared signing key matching the service's `CRITIQUE_PLATFORM_SECRET`. Keep it out of client configuration. |
 
 Daruma checks access, project policy and revision before calling
