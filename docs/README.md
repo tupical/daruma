@@ -43,7 +43,7 @@ with humans and AI.
 | --- | --- |
 | [adr/terminal-execution-layer.md](adr/terminal-execution-layer.md) | Daruma as the terminal execution layer. |
 | [adr/parallel-agent-isolation.md](adr/parallel-agent-isolation.md) | Parallel agent isolation model. |
-| [adr/work-units-and-artifacts.md](adr/work-units-and-artifacts.md) | Work units and artifact registry. |
+| [MeiSei ADR-0022](https://github.com/tupical/meisei.ru/blob/e42b536d1544dc05f618a3c6f1389797eb04073a/adr/0022-work-units-and-artifacts.md) | Work units and artifact registry (`meisei.work-units-and-artifacts`). |
 | [adr/workspacegraph.md](adr/workspacegraph.md) | WorkspaceGraph structural graph. |
 
 ## Russian docs
