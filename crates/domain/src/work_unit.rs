@@ -1,7 +1,7 @@
 //! WorkUnit entity — the minimal dispatchable unit of work, subordinate to
-//! a task (ADR docs/adr/work-units-and-artifacts.md, P3). Work units only
-//! materialize when the lazy-activation rule fires; simple tasks keep the
-//! plain `task claim` path untouched.
+//! a task (MeiSei ADR-0022, P3; see `docs/README.md` for the public snapshot).
+//! Work units only materialize when the lazy-activation rule fires; simple
+//! tasks keep the plain `task claim` path untouched.
 
 use daruma_shared::{time, AgentId, PlanId, TaskId, Timestamp, WorkUnitId};
 use serde::{Deserialize, Serialize};

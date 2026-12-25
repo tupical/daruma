@@ -1,7 +1,7 @@
 //! WorkLease entity — a TTL'd resource reservation held by an agent while it
 //! works a task. Originally file/path globs only; generalized to arbitrary
-//! resource URIs with modes and fencing tokens (ADR
-//! docs/adr/work-units-and-artifacts.md, P1).
+//! resource URIs with modes and fencing tokens (MeiSei ADR-0022, P1;
+//! see `docs/README.md` for the public snapshot).
 
 use daruma_shared::{normalize_lease_path, AgentId, ProjectId, TaskId, Timestamp, WorkLeaseId};
 use serde::{Deserialize, Serialize};
