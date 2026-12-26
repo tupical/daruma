@@ -1,5 +1,5 @@
 //! Handoff contract — a first-class gate between two work units (P5,
-//! ADR docs/adr/work-units-and-artifacts.md).
+//! MeiSei ADR-0022; see `docs/README.md` for the public snapshot).
 //!
 //! A handoff makes the knowledge transfer between units explicit instead of
 //! burying it in comments: the producing unit *requests* a handoff naming the

@@ -617,7 +617,7 @@ pub enum Event {
         at: Timestamp,
     },
 
-    // ── Work units (P3, ADR work-units-and-artifacts) ────────────────────────
+    // ── Work units (P3, MeiSei ADR-0022; see docs/README.md) ───────────────
     /// A work unit was created under a task.
     WorkUnitCreated {
         work_unit: WorkUnit,
