@@ -2,10 +2,10 @@ name: Docs decision governance
 
 on:
   pull_request:
-    paths: ["**/*.md", "**/*.mdx"]
+    paths: ["**/*.md", "**/*.mdx", ".github/workflows/docs-governance.yml", "scripts/*decision_scope.py"]
   push:
     branches: [main]
-    paths: ["**/*.md", "**/*.mdx"]
+    paths: ["**/*.md", "**/*.mdx", ".github/workflows/docs-governance.yml", "scripts/*decision_scope.py"]
   workflow_dispatch:
 
 permissions:
@@ -13,7 +13,16 @@ permissions:
 
 jobs:
   decisions:
-    uses: tupical/meisei.ru/.github/workflows/docs-decision-governance.yml@main
-    with:
-      base_sha: ${{ github.event.pull_request.base.sha || github.event.before }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Test decision scope
+        run: python3 scripts/test_decision_scope.py
+      - name: Check changed decisions
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: python3 scripts/decision_scope.py "$BASE_SHA"
 
