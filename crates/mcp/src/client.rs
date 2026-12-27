@@ -169,6 +169,34 @@ impl ApiClient {
             return Ok(self.agent_id.clone());
         }
 
+        let workspace = self.hosted_workspace_info().await?;
+        let agent_id = workspace
+            .get("mcp_agent_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("hosted MCP workspace info has no mcp_agent_id"))?;
+        agent_id
+            .parse::<AgentId>()
+            .map_err(|err| anyhow::anyhow!("hosted MCP returned invalid mcp_agent_id: {err}"))?;
+        Ok(agent_id.to_string())
+    }
+
+    pub(crate) fn binding_client(&self) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            !self.token.trim().is_empty() && self.logical_agent_id.is_none(),
+            "expected an authenticated client without a selector"
+        );
+        let mut client = self.clone();
+        client.http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        Ok(client)
+    }
+
+    pub(crate) fn workspace_header(&self) -> Option<&str> {
+        self.workspace_id.as_deref()
+    }
+
+    pub(crate) async fn hosted_workspace_info(&self) -> anyhow::Result<Value> {
         let response = self
             .post_json(
                 "/v1/mcp",
@@ -187,15 +215,15 @@ impl ApiClient {
             .pointer("/result/content/0/text")
             .and_then(Value::as_str)
             .ok_or_else(|| anyhow::anyhow!("hosted MCP identity response has no text payload"))?;
-        let workspace: Value = serde_json::from_str(text)?;
-        let agent_id = workspace
-            .get("mcp_agent_id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| anyhow::anyhow!("hosted MCP workspace info has no mcp_agent_id"))?;
-        agent_id
-            .parse::<AgentId>()
-            .map_err(|err| anyhow::anyhow!("hosted MCP returned invalid mcp_agent_id: {err}"))?;
-        Ok(agent_id.to_string())
+        anyhow::ensure!(
+            response.get("error").is_none()
+                && matches!(
+                    response.pointer("/result/isError"),
+                    None | Some(Value::Bool(false))
+                ),
+            "hosted workspace lookup failed"
+        );
+        Ok(serde_json::from_str(text)?)
     }
 
     /// Session dedup lookup (task D). Given an object `id` and its current

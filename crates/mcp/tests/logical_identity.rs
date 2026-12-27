@@ -9,6 +9,11 @@ use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 
 async fn start_fixture(app: Router) -> (String, tokio::task::JoinHandle<()>) {
+    let app = app.route("/v1/cloud/session", get(|| async { Json(json!({"workspace_id":"00000000-0000-4000-8000-000000000010", "workspace_slug":"demo"})) }))
+        .route("/v1/mcp", post(|| async {
+            let info = json!({"account":{"email":"a@example.test"},"workspace":{"slug":"demo"}});
+            Json(json!({"result":{"content":[{"text":info.to_string()}]}}))
+        }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -50,7 +55,13 @@ async fn lost_response_keeps_retry_key_and_explicit_reuse_never_registers() {
     assert!(bind(client.clone(), &root, "builder", "Builder", None)
         .await
         .is_err());
-    let saved = std::fs::read_to_string(root.join("builder.json")).unwrap();
+    let file = std::fs::read_dir(&root)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let saved = std::fs::read_to_string(file).unwrap();
     let saved: Value = serde_json::from_str(&saved).unwrap();
     assert!(saved["binding_id"].is_string());
     assert!(saved["logical_agent_id"].is_null());
@@ -113,9 +124,7 @@ async fn binding_persists_before_registration_and_propagates_without_rekeying_ru
         .route("/v1/cloud/agents/{id}", get(|| async { Json(json!({"id": "00000000-0000-4000-8000-000000000001"})) }))
         .route("/v1/probe", any(|headers: HeaderMap| async move { Json(json!({"logical": headers.get("x-daruma-logical-agent-id").unwrap().to_str().unwrap()})) }))
         .with_state(state.clone());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (url, server) = start_fixture(app).await;
     let root = std::env::temp_dir().join(format!("logical-test-{}", uuid::Uuid::new_v4()));
     let client = ApiClient::new(&url, "same-existing-credential");
     let runtime = client.agent_id().to_owned();
