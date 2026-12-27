@@ -18,7 +18,11 @@ async fn real_stdio_adapter_binds_before_initialize_reads() {
         trace.lock().unwrap().push((path.clone(), logical));
         Json(match path.as_str() {
             "/v1/cloud/agents" => json!({"id": "00000000-0000-4000-8000-000000000001"}),
-            "/v1/mcp" => json!({"result": {"content": [{"text": "{\"mcp_agent_id\":\"00000000-0000-4000-8000-000000000099\"}"}]}}),
+            "/v1/cloud/session" => json!({"workspace_id":"00000000-0000-4000-8000-000000000010", "workspace_slug":"demo"}),
+            "/v1/mcp" => {
+                let info = json!({"mcp_agent_id":"00000000-0000-4000-8000-000000000099", "account":{"email":"a@example.test"}, "workspace":{"slug":"demo"}});
+                json!({"result":{"content":[{"text":info.to_string()}]}})
+            },
             "/v1/claims" => json!({"claims": []}),
             p if p.starts_with("/v1/cloud/agents/") => json!({"id": "00000000-0000-4000-8000-000000000001"}),
             _ => json!({}),
@@ -70,9 +74,26 @@ async fn real_stdio_adapter_binds_before_initialize_reads() {
         );
     }
     let calls = trace.lock().unwrap();
+    assert_eq!(calls[0].0, "/v1/cloud/session");
+    let registration = calls
+        .iter()
+        .position(|(path, _)| path == "/v1/cloud/agents")
+        .unwrap();
+    assert!(calls[..registration]
+        .iter()
+        .any(|(path, _)| path == "/v1/mcp"));
+    assert!(
+        calls[..registration]
+            .iter()
+            .all(|(path, id)| id.is_none()
+                && matches!(path.as_str(), "/v1/cloud/session" | "/v1/mcp"))
+    );
     assert_eq!(
-        calls[0].0, "/v1/cloud/agents",
-        "bootstrap must precede identity/claim/task lookup: {calls:?}"
+        calls
+            .iter()
+            .filter(|(p, id)| p == "/v1/mcp" && id.is_none())
+            .count(),
+        2
     );
     assert!(calls.iter().any(|(p, _)| p == "/v1/claims"));
     assert_eq!(
@@ -82,10 +103,11 @@ async fn real_stdio_adapter_binds_before_initialize_reads() {
             .count(),
         1
     );
-    for (path, id) in calls
-        .iter()
-        .filter(|(p, _)| !p.starts_with("/v1/cloud/agents"))
-    {
+    for (path, id) in calls.iter().filter(|(p, id)| {
+        !p.starts_with("/v1/cloud/agents")
+            && p != "/v1/cloud/session"
+            && !(p == "/v1/mcp" && id.is_none())
+    }) {
         assert_eq!(
             id.as_deref(),
             Some("00000000-0000-4000-8000-000000000001"),

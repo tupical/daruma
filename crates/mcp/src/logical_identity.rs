@@ -4,6 +4,7 @@ use crate::ApiClient;
 use anyhow::{bail, Context};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::{
     fs::{self, OpenOptions},
     io::Write,
@@ -18,7 +19,7 @@ pub const HEADER: &str = "x-daruma-logical-agent-id";
 #[serde(deny_unknown_fields)]
 struct Binding {
     version: u8,
-    server: String,
+    scope: String,
     binding_id: Uuid,
     logical_agent_id: Option<Uuid>,
 }
@@ -48,6 +49,43 @@ fn atomic_save(path: &Path, binding: &Binding) -> anyhow::Result<()> {
     Ok(())
 }
 
+// The existing cloud session supplies the resolved workspace UUID, even for
+// OAuth clients without a workspace header. Only the authenticated gateway
+// supplies the account email. Never key by a display label or a rotating token.
+async fn scope_key(client: &ApiClient, name: &str) -> anyhow::Result<String> {
+    let url = reqwest::Url::parse(client.base_url())?;
+    let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    anyhow::ensure!(
+        url.has_host()
+            && (url.scheme() == "https" || (url.scheme() == "http" && loopback))
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "invalid binding deployment"
+    );
+    let session = client.get_json("/v1/cloud/session").await?;
+    let workspace: Uuid = session["workspace_id"]
+        .as_str()
+        .context("missing workspace")?
+        .parse()?;
+    if let Some(header) = client.workspace_header() {
+        anyhow::ensure!(header.parse::<Uuid>()? == workspace, "workspace mismatch");
+    }
+    let info = client.hosted_workspace_info().await?;
+    let slug = session["workspace_slug"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .context("missing workspace slug")?;
+    anyhow::ensure!(info["workspace"]["slug"] == slug, "workspace mismatch");
+    let account = info["account"]["email"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .context("missing authenticated account")?;
+    let key = serde_json::to_vec(&(url.as_str().trim_end_matches('/'), account, workspace, name))?;
+    Ok(format!("{:x}", Sha256::digest(key)))
+}
+
 /// Finish before dispatching any task/plan read, including initialize preload.
 /// A crashed owner's lock is deliberately NOT guessed stale: fail incomplete
 /// rather than race another writer or regenerate the server dedup key.
@@ -70,8 +108,20 @@ pub async fn bind(
     }
     fs::create_dir_all(root)
         .context("incomplete logical setup: cannot create identity directory")?;
-    let path = root.join(format!("{binding_name}.json"));
-    let lock_path = root.join(format!("{binding_name}.lock"));
+    // A v1 file has no account provenance. Don't claim it or mint a second
+    // registration over an unresolved retry. Leave it intact for inspection.
+    if root.join(format!("{binding_name}.json")).try_exists()?
+        || root.join(format!("{binding_name}.lock")).try_exists()?
+    {
+        bail!("incomplete logical setup: invalid identity state (unscoped legacy binding); choose a new binding name");
+    }
+    let bootstrap = client.binding_client()?;
+    let scope = tokio::time::timeout(Duration::from_secs(30), scope_key(&bootstrap, binding_name))
+        .await
+        .context("incomplete logical setup: context lookup timed out")?
+        .map_err(|_| anyhow::anyhow!("incomplete logical setup: cannot verify binding context"))?;
+    let path = root.join(format!("v2-{scope}.json"));
+    let lock_path = path.with_extension("lock");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(35);
     let _lock = loop {
         match OpenOptions::new().write(true).create_new(true).open(&lock_path) {
@@ -88,16 +138,16 @@ pub async fn bind(
             "incomplete logical setup: invalid identity state; do not regenerate its retry key",
         )?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Binding {
-            version: 1,
-            server: client.base_url().trim_end_matches('/').to_owned(),
+            version: 2,
+            scope: scope.clone(),
             binding_id: Uuid::new_v4(),
             logical_agent_id: None,
         },
         Err(e) => return Err(e).context("incomplete logical setup: cannot read identity state"),
     };
-    if binding.version != 1 || binding.server != client.base_url().trim_end_matches('/') {
+    if binding.version != 2 || binding.scope != scope {
         bail!(
-            "incomplete logical setup: binding version/server mismatch; choose a separate binding"
+            "incomplete logical setup: binding version/scope mismatch; choose a separate binding"
         );
     }
     if let Some(id) = reuse {
@@ -108,9 +158,9 @@ pub async fn bind(
         .context("incomplete logical setup: cannot persist bootstrap key")?;
     let response = tokio::time::timeout(Duration::from_secs(30), async {
         match binding.logical_agent_id {
-            Some(id) => client.get_json(&format!("/v1/cloud/agents/{id}")).await,
+            Some(id) => bootstrap.get_json(&format!("/v1/cloud/agents/{id}")).await,
             None => {
-                client
+                bootstrap
                     .post_json(
                         "/v1/cloud/agents",
                         json!({"binding_id": binding.binding_id, "name": display_name}),
