@@ -296,6 +296,11 @@ network by design.
   an `apply_event` is the canonical projection; reads must go through
   them. `RelationRepo` exposes `insert`, `get`, `delete`,
   `list_by_task`, `blockers_of`, `blocks_targets_of`.
+- For task projections that read a task before writing it, `TaskRepo::apply_event`
+  starts `BEGIN IMMEDIATE` before the read. A concurrent WAL writer then waits
+  at the transaction boundary instead of invalidating the projection snapshot.
+  File-backed connections use the existing 5 s SQLite busy timeout. Callers of
+  `apply_event_tx` still own their transaction and its locking policy.
 - `ActivityRepo::list_for_task(task_id, cursor, limit, verbs?)` —
   cursor-paginated (exclusive `seq` lower bound); returns
   `(Vec<Activity>, next_cursor, has_more)`.

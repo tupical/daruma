@@ -306,7 +306,23 @@ impl TaskRepo {
     ///
     /// Non-task events are silently ignored.
     pub async fn apply_event(&self, envelope: &EventEnvelope) -> Result<()> {
-        let mut tx = self.begin_tx().await?;
+        // Reserve the WAL writer before get_task_tx: a subscriber commit between
+        // SELECT and UPSERT would make a deferred snapshot unwritable (517).
+        // Don't take a writer lock for events this projection ignores.
+        let mut tx = match &envelope.payload {
+            Event::TaskUpdated { .. }
+            | Event::TaskStatusChanged { .. }
+            | Event::TaskPriorityChanged { .. }
+            | Event::TaskCompleted { .. }
+            | Event::TaskDeleted { .. }
+            | Event::TaskReopened { .. }
+            | Event::TaskClosed { .. } => self
+                .pool
+                .begin_with("BEGIN IMMEDIATE")
+                .await
+                .map_err(|e| CoreError::storage(e.to_string()))?,
+            _ => self.begin_tx().await?,
+        };
         self.apply_event_tx(&mut tx, envelope).await?;
         tx.commit()
             .await
@@ -513,6 +529,8 @@ impl TaskRepo {
 
             Event::TaskClosed { task_id, at, .. } => {
                 if let Some(mut task) = get_task_tx(tx, *task_id).await? {
+                    #[cfg(test)]
+                    tests::try_marker_write().await;
                     let before = task_value(&task)?;
                     task.completed_at = Some(*at);
                     task.updated_at = *at;
@@ -946,6 +964,86 @@ mod tests {
     use daruma_domain::Actor;
     use daruma_events::{Event, EventEnvelope};
     use daruma_shared::TaskId;
+
+    tokio::task_local! {
+        static MARKER_WRITER: std::cell::Cell<Option<SqlitePool>>;
+    }
+
+    // Run a second connection exactly between the close projection's read and write.
+    pub(super) async fn try_marker_write() {
+        let Ok(Some(pool)) = MARKER_WRITER.try_with(std::cell::Cell::take) else {
+            return;
+        };
+        let mut writer = pool.acquire().await.unwrap().detach();
+        sqlx::query("PRAGMA busy_timeout = 0")
+            .execute(&mut writer)
+            .await
+            .unwrap();
+        if let Err(e) = sqlx::query("INSERT INTO marker VALUES (1)")
+            .execute(&mut writer)
+            .await
+        {
+            assert_eq!(e.as_database_error().unwrap().code().as_deref(), Some("5"));
+        }
+    }
+
+    #[tokio::test]
+    async fn close_projection_reserves_writer_before_reading_task() {
+        let file = std::env::temp_dir().join(format!("close-{}.sqlite", uuid::Uuid::new_v4()));
+        let db = Db::open(file.to_str().unwrap()).await.unwrap();
+        db.migrate().await.unwrap();
+        sqlx::query("CREATE TABLE marker (id INTEGER PRIMARY KEY)")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        let repo = TaskRepo::new(db.pool().clone());
+        let id = TaskId::new();
+        let task = daruma_domain::NewTask {
+            id: Some(id),
+            status: Some(Status::Done),
+            ..daruma_domain::NewTask::new("close")
+        };
+        let mut created = EventEnvelope::new(Actor::user(), Event::TaskCreated { task });
+        created.seq = 14;
+        repo.apply_event(&created).await.unwrap();
+        let at = daruma_shared::time::now();
+        let mut close = EventEnvelope::new(
+            Actor::user(),
+            Event::TaskClosed {
+                task_id: id,
+                by: Actor::user(),
+                at,
+            },
+        );
+        close.seq = 15;
+        let writer = std::cell::Cell::new(Some(db.pool().clone()));
+        MARKER_WRITER
+            .scope(writer, async {
+                repo.apply_event(&close).await.unwrap();
+                assert!(MARKER_WRITER.with(std::cell::Cell::take).is_none());
+            })
+            .await;
+        let task = repo.get(id).await.unwrap().unwrap();
+        assert_eq!(task.completed_at, Some(at));
+        assert_eq!(task.status, Status::Done);
+        assert_eq!(task.updated_event_id, Some(close.id));
+        assert_eq!(task.updated_event_seq, Some(close.seq));
+        let versions: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM entity_versions WHERE entity_id = ? AND source_event_id = ?",
+        )
+        .bind(id.to_string())
+        .bind(close.id.to_string())
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(versions, 1);
+        sqlx::query("INSERT INTO marker VALUES (1)")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        db.pool().close().await;
+        std::fs::remove_file(file).unwrap();
+    }
 
     #[tokio::test]
     async fn task_created_and_retrieved() {
